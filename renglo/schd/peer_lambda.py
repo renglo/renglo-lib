@@ -15,7 +15,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from renglo.runtime import apply_handler_invocation_context
+from renglo.runtime import AUTH_ROLES_PAYLOAD_KEY, apply_handler_invocation_context
+from renglo.schd.handler_roles import role_denial
 from renglo.schd.peer_detached import DETACHED_DEADLINE_SECONDS, complete_detached
 
 _handler_cache: Dict[str, Any] = {}
@@ -175,11 +176,17 @@ def _run_handler(handler_name: str, payload: Dict[str, Any]) -> Any:
     # schema request does not execute run() with default inputs.
     describe = _reserved_flag(payload.pop("_describe", False))
     payload.pop("_stack", None)
+    enforce_roles = AUTH_ROLES_PAYLOAD_KEY in payload
+    caller_roles = payload.get(AUTH_ROLES_PAYLOAD_KEY) if enforce_roles else None
     if describe:
         describe_method = getattr(handler, "describe", None)
         if callable(describe_method):
             return describe_method(payload)
         return _describe_fallback(base_handler_name)
+    if enforce_roles:
+        denied = role_denial(handler, caller_roles)
+        if denied:
+            return denied
     return handler.run(payload)
 
 
@@ -232,6 +239,17 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return {"statusCode": 202, "success": True, "body": {"status": "recorded"}}
 
         result = _run_handler(str(handler_name), payload)
+        if (
+            isinstance(result, dict)
+            and result.get("success") is False
+            and result.get("status") == 403
+        ):
+            return {
+                "statusCode": 403,
+                "success": False,
+                "error": result.get("error") or "Role does not allow this handler",
+                "body": normalize_for_json(result),
+            }
         return {
             "statusCode": 200,
             "success": True,
