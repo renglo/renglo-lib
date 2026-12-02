@@ -152,6 +152,9 @@ class FakeAuthModel:
         }
 
     def get_rel(self, index, rel):
+        for item in self.rels.get(index, []):
+            if item.get("rel") == rel:
+                return {"success": True, "document": item, "status": 200}
         return {"success": False, "message": "Entity not found", "status": 404}
 
     def list_rel(self, index, limit=50, lastkey=None):
@@ -225,6 +228,11 @@ class SoftDeleteControllerTests(unittest.TestCase):
             self.extension_index, "e2", "extension", "OnlyCut"
         )
         self.store.rels["irn:rel:user:team:user-1:*"] = [{"rel": "t1"}]
+        self.store.rels["irn:rel:user:portfolio:user-1:*"] = [
+            {"rel": "p_live"},
+            {"rel": "p_dead"},
+            {"rel": "p_arch"},
+        ]
         self.store.rels["irn:rel:team:portfolio:t1:*"] = [
             {"rel": "p_dead"},
             {"rel": "p_live"},
@@ -300,7 +308,9 @@ class SoftDeleteControllerTests(unittest.TestCase):
         self.assertEqual(self.store.deleted_rels, [])
 
     def test_soft_delete_keeps_the_row_and_its_rels(self):
-        deleted = self.auth.remove_org_funnel(portfolio_id="p_live", org_id="o_live")
+        deleted = self.auth.remove_org_funnel(
+            portfolio_id="p_live", org_id="o_live", user_id="user-1"
+        )
         self.assertTrue(deleted["success"])
         stored = self.store.entities[(self.org_index, "o_live")]
         self.assertEqual(stored["status"], ENTITY_STATUS_DELETED)
@@ -311,7 +321,9 @@ class SoftDeleteControllerTests(unittest.TestCase):
             404,
         )
 
-        again = self.auth.remove_portfolio_funnel(portfolio_id="p_dead")
+        again = self.auth.remove_portfolio_funnel(
+            portfolio_id="p_dead", user_id="user-1"
+        )
         self.assertTrue(again["success"])
         self.assertEqual(again["message"], "Portfolio already deleted")
         self.assertEqual(self.store.deleted_entities, [])
@@ -320,6 +332,7 @@ class SoftDeleteControllerTests(unittest.TestCase):
         updated = self.auth.update_entity(
             "portfolio",
             portfolio_id="p_live",
+            user_id="user-1",
             payload={"name": "Renamed", "status": "deleted"},
         )
         self.assertTrue(updated["success"])
@@ -331,7 +344,9 @@ class SoftDeleteControllerTests(unittest.TestCase):
         )
 
     def test_new_entities_are_marked_active(self):
-        created = self.auth.create_entity("org", portfolio_id="p_live", name="New")
+        created = self.auth.create_entity(
+            "org", portfolio_id="p_live", name="New", user_id="user-1"
+        )
         self.assertEqual(created["document"]["status"], ENTITY_STATUS_ACTIVE)
 
     def test_new_tool_installs_are_written_as_extensions(self):
@@ -340,6 +355,7 @@ class SoftDeleteControllerTests(unittest.TestCase):
             portfolio_id="p_live",
             name="Dumbo",
             handle="dumbo",
+            user_id="user-1",
         )
         document = created["document"]
         self.assertEqual(document["type"], "extension")
@@ -470,7 +486,9 @@ class SoftDeleteControllerTests(unittest.TestCase):
 
     def test_extension_delete_refuses_an_org_document(self):
         self.store.entities[(self.extension_index, "e1")]["type"] = "org"
-        refused = self.auth.remove_tool_funnel(portfolio_id="p_live", tool_id="e1")
+        refused = self.auth.remove_tool_funnel(
+            portfolio_id="p_live", tool_id="e1", user_id="user-1"
+        )
         self.assertFalse(refused["success"])
         self.assertEqual(refused["message"], HARD_DELETE_REFUSED)
         self.assertEqual(
@@ -480,7 +498,9 @@ class SoftDeleteControllerTests(unittest.TestCase):
         self.assertEqual(self.store.deleted_rels, [])
 
     def test_extension_delete_still_removes_an_extension(self):
-        removed = self.auth.remove_tool_funnel(portfolio_id="p_live", tool_id="e2")
+        removed = self.auth.remove_tool_funnel(
+            portfolio_id="p_live", tool_id="e2", user_id="user-1"
+        )
         self.assertTrue(removed["success"])
         self.assertNotIn((self.extension_index, "e2"), self.store.entities)
         self.assertIn((self.portfolio_index, "p_live"), self.store.entities)

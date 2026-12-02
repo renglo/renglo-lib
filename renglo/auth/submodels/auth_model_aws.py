@@ -781,6 +781,39 @@ class AuthModel:
                 "document": rel_document,
                 "status" : e.response['ResponseMetadata']['HTTPStatusCode']
                 }
+
+    def create_rel_exclusive(self, **rel_document):
+        """Insert a rel only when that index/rel pair does not exist yet.
+
+        A pair that is already stored is success. The item is not replaced.
+        """
+        try:
+            response = self.rel_table.put_item(
+                Item=rel_document,
+                ConditionExpression='attribute_not_exists(#idx) AND attribute_not_exists(#rel)',
+                ExpressionAttributeNames={'#idx': 'index', '#rel': 'rel'},
+            )
+            return {
+                "success": True,
+                "message": "Rel created",
+                "document": rel_document,
+                "status": response['ResponseMetadata']['HTTPStatusCode'],
+            }
+        except ClientError as e:
+            code = e.response.get('Error', {}).get('Code', '')
+            if code == 'ConditionalCheckFailedException':
+                return {
+                    "success": True,
+                    "message": "Rel exists",
+                    "document": rel_document,
+                    "status": 200,
+                }
+            return {
+                "success": False,
+                "message": e.response['Error']['Message'],
+                "document": rel_document,
+                "status": e.response['ResponseMetadata']['HTTPStatusCode'],
+            }
         
 
 

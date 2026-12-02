@@ -1968,6 +1968,11 @@ class AuthController:
         if type == 'tool':
             type = 'extension'
 
+        if type in ('org', 'extension'):
+            denied = self._maintainer_guard(kwargs.get('portfolio_id'), kwargs.get('user_id'))
+            if denied:
+                return denied
+
         self.logger.debug('Data:')
         self.logger.debug(kwargs)
 
@@ -2204,7 +2209,12 @@ class AuthController:
     def update_entity(self,type,**kwargs):
         #data = request.json 
            
-        result = {}   
+        result = {}
+
+        if type in ('portfolio', 'org', 'extension', 'tool'):
+            denied = self._maintainer_guard(kwargs.get('portfolio_id'), kwargs.get('user_id'))
+            if denied:
+                return denied
         
         #1. Check if the document exists
         response_1 = self.get_entity(type,**kwargs)
@@ -2331,9 +2341,512 @@ class AuthController:
         return result
 
 
+    @staticmethod
+    def _rel_key_ok(value):
+        """Reject ids that would move a rel partition boundary."""
+        text = str(value or "")
+        if not text or text.strip() != text:
+            return False
+        return not any(char in text for char in (":", "/", "*"))
 
+    def _acting_user_id(self, explicit=None):
+        """Token identity wins. A body user id is used only when no request is present."""
+        try:
+            from renglo.auth.request_identity import current_identity
+            user_id = str((current_identity() or {}).get("user_id") or "")
+            if user_id:
+                return user_id
+        except Exception:
+            pass
+        return str(explicit or "")
+
+    def require_portfolio_owner(self, user_id, portfolio_id):
+        """Exact user:portfolio lookup. Team membership does not pass."""
+        if not user_id or not portfolio_id:
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        found = self.get_rel(
+            "user:portfolio",
+            user_id=user_id,
+            portfolio_id=portfolio_id,
+        )
+        if not found or not found.get("success"):
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        return {"success": True, "status": 200}
+
+    def _owner_guard(self, portfolio_id, explicit=None):
+        decision = self.require_portfolio_owner(
+            self._acting_user_id(explicit),
+            portfolio_id,
+        )
+        if decision.get("success"):
+            return None
+        return decision
+
+    def require_portfolio_maintainer(self, user_id, portfolio_id):
+        """Exact user:maintainer lookup. Team membership does not pass."""
+        if not user_id or not portfolio_id:
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        found = self.get_rel(
+            "user:maintainer",
+            user_id=user_id,
+            portfolio_id=portfolio_id,
+        )
+        if not found or not found.get("success"):
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        return {"success": True, "status": 200}
+
+    def _maintainer_guard(self, portfolio_id, explicit=None):
+        """Owner or portfolio maintainer. The owner needs no maintainer row."""
+        user_id = self._acting_user_id(explicit)
+        if self.require_portfolio_owner(user_id, portfolio_id).get("success"):
+            return None
+        if self.require_portfolio_maintainer(user_id, portfolio_id).get("success"):
+            return None
+        return {"success": False, "message": "Unauthorized", "status": 403}
+
+    def _put_exclusive_rel(self, index, rel):
+        document = {"index": index, "rel": rel}
+        writer = getattr(self.AUM, "create_rel_exclusive", None)
+        if writer is None:
+            return {
+                "success": False,
+                "message": "Exclusive rel write is unavailable",
+                "status": 500,
+            }
+        return writer(**document)
+
+    def write_ownership(self, user_id, portfolio_id):
+        """The public name cannot mint an owner. Creation uses the private writer."""
+        return {
+            "success": False,
+            "message": "Ownership rels are not written here.",
+            "status": 400,
+        }
+
+    def _write_ownership(self, user_id, portfolio_id):
+        """Write both ownership directions. The general rel writer cannot do this."""
+        if not self._rel_key_ok(user_id) or not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid ownership id", "status": 400}
+        forward = ("irn:rel:user:portfolio:" + user_id + ":*", portfolio_id)
+        reverse = ("irn:rel:portfolio:user:" + portfolio_id + ":*", user_id)
+        first = self._put_exclusive_rel(*forward)
+        if not first or not first.get("success"):
+            return first or {
+                "success": False,
+                "message": "Could not record ownership",
+                "status": 500,
+            }
+        second = self._put_exclusive_rel(*reverse)
+        if not second or not second.get("success"):
+            self.AUM.delete_rel(index=forward[0], rel=forward[1])
+            return second or {
+                "success": False,
+                "message": "Could not record ownership",
+                "status": 500,
+            }
+        return {"success": True, "message": "Ownership recorded", "status": 200}
+
+    def _maintainer_keys(self, user_id, portfolio_id):
+        return (
+            ("irn:rel:user:maintainer:" + user_id + ":*", portfolio_id),
+            ("irn:rel:portfolio:maintainer:" + portfolio_id + ":*", user_id),
+        )
+
+    def _write_maintainer(self, user_id, portfolio_id):
+        """Write both maintainer directions. The general rel writer cannot do this."""
+        if not self._rel_key_ok(user_id) or not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid maintainer id", "status": 400}
+        forward, reverse = self._maintainer_keys(user_id, portfolio_id)
+        first = self._put_exclusive_rel(*forward)
+        if not first or not first.get("success"):
+            return first or {
+                "success": False,
+                "message": "Could not record maintainer",
+                "status": 500,
+            }
+        second = self._put_exclusive_rel(*reverse)
+        if not second or not second.get("success"):
+            self.AUM.delete_rel(index=forward[0], rel=forward[1])
+            return second or {
+                "success": False,
+                "message": "Could not record maintainer",
+                "status": 500,
+            }
+        return {"success": True, "message": "Maintainer recorded", "status": 200}
+
+    def _delete_maintainer(self, user_id, portfolio_id):
+        """Remove both maintainer directions. Restore the forward row if the reverse delete fails."""
+        if not self._rel_key_ok(user_id) or not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid maintainer id", "status": 400}
+        forward, reverse = self._maintainer_keys(user_id, portfolio_id)
+        had_forward = self.AUM.get_rel(forward[0], forward[1])
+        removed = self.AUM.delete_rel(index=forward[0], rel=forward[1])
+        if not removed or not removed.get("success"):
+            return removed or {
+                "success": False,
+                "message": "Could not remove maintainer",
+                "status": 500,
+            }
+        removed_reverse = self.AUM.delete_rel(index=reverse[0], rel=reverse[1])
+        if not removed_reverse or not removed_reverse.get("success"):
+            if had_forward and had_forward.get("success"):
+                self._put_exclusive_rel(*forward)
+            return removed_reverse or {
+                "success": False,
+                "message": "Could not remove maintainer",
+                "status": 500,
+            }
+        return {"success": True, "message": "Maintainer removed", "status": 200}
+
+    def _find_maintainer_user(self, maintainer_id="", email=""):
+        """Resolve the person being granted. An id and an email together are refused."""
+        if maintainer_id and email:
+            return {
+                "success": False,
+                "message": "Pass a user id or an email",
+                "status": 400,
+            }
+        if maintainer_id:
+            if not self._rel_key_ok(maintainer_id):
+                return {"success": False, "message": "Invalid user id", "status": 400}
+            found = self.get_entity("user", user_id=maintainer_id)
+            if not found or not found.get("success"):
+                return {"success": False, "message": "User not found", "status": 404}
+            return {"success": True, "document": found.get("document") or {}, "status": 200}
+        wanted = str(email or "").strip().lower()
+        if "@" not in wanted:
+            return {
+                "success": False,
+                "message": "A user id or an email is required",
+                "status": 400,
+            }
+        listed = self._list_partition("irn:entity:user:*")
+        if not listed.get("success"):
+            return listed
+        matches = []
+        for user in listed.get("items") or []:
+            address = str((user or {}).get("email") or "").strip().lower()
+            if address == wanted and self._rel_key_ok((user or {}).get("_id")):
+                matches.append(user)
+        if not matches:
+            return {"success": False, "message": "User not found", "status": 404}
+        if len(matches) > 1:
+            return {
+                "success": False,
+                "message": "More than one user has that email",
+                "status": 409,
+                "document": [user.get("_id") for user in matches],
+            }
+        return {"success": True, "document": matches[0], "status": 200}
+
+    def _maintainer_document(self, user):
+        return {
+            "user_id": user.get("_id"),
+            "email": user.get("email") or "",
+            "name": user.get("name") or "",
+        }
+
+    def portfolio_role(self, portfolio_id, user_id=None):
+        """The caller's own relationship to a portfolio. It does not list other people."""
+        actor = self._acting_user_id(user_id)
+        if not actor or not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        if self.require_portfolio_owner(actor, portfolio_id).get("success"):
+            role = "owner"
+        elif self.require_portfolio_maintainer(actor, portfolio_id).get("success"):
+            role = "maintainer"
+        else:
+            role = "member"
+        return {
+            "success": True,
+            "message": "Portfolio role",
+            "status": 200,
+            "document": {
+                "role": role,
+                "user_id": actor,
+                "can_administer": role in ("owner", "maintainer"),
+                "can_own": role == "owner",
+            },
+        }
+
+    def list_portfolio_maintainers(self, portfolio_id, user_id=None):
+        """Owners can see who runs the portfolio. Maintainers cannot appoint anyone."""
+        denied = self._owner_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid portfolio id", "status": 400}
+        listed = self.list_rel("portfolio:maintainer", portfolio_id=portfolio_id)
+        if not listed or not listed.get("success"):
+            return listed or {
+                "success": False,
+                "message": "Could not list maintainers",
+                "status": 500,
+            }
+        people = []
+        for item in (listed.get("document") or {}).get("items") or []:
+            maintainer_id = str((item or {}).get("rel") or "")
+            if not self._rel_key_ok(maintainer_id):
+                continue
+            found = self.get_entity("user", user_id=maintainer_id)
+            user = (found or {}).get("document") or {"_id": maintainer_id}
+            people.append(self._maintainer_document(user))
+        return {
+            "success": True,
+            "message": "Maintainers listed",
+            "status": 200,
+            "document": people,
+        }
+
+    def assign_portfolio_maintainer(self, portfolio_id, maintainer_id="", email="", user_id=None):
+        """An owner grants portfolio and org admin. A maintainer cannot grant it."""
+        denied = self._owner_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid portfolio id", "status": 400}
+        portfolio = self.get_entity("portfolio", portfolio_id=portfolio_id)
+        if not portfolio or not portfolio.get("success"):
+            return {"success": False, "message": "Portfolio not found", "status": 404}
+        found = self._find_maintainer_user(maintainer_id, email)
+        if not found.get("success"):
+            return found
+        target = found["document"]
+        written = self._write_maintainer(target.get("_id"), portfolio_id)
+        if not written.get("success"):
+            return written
+        document = self._maintainer_document(target)
+        document["portfolio_id"] = portfolio_id
+        return {
+            "success": True,
+            "message": "Maintainer assigned",
+            "status": 200,
+            "document": document,
+        }
+
+    def remove_portfolio_maintainer(self, portfolio_id, maintainer_id="", email="", user_id=None):
+        """An owner removes the maintainer pair. A maintainer cannot remove it."""
+        denied = self._owner_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid portfolio id", "status": 400}
+        found = self._find_maintainer_user(maintainer_id, email)
+        if not found.get("success"):
+            return found
+        target = found["document"]
+        removed = self._delete_maintainer(target.get("_id"), portfolio_id)
+        if not removed.get("success"):
+            return removed
+        document = self._maintainer_document(target)
+        document["portfolio_id"] = portfolio_id
+        removed["document"] = document
+        removed["message"] = "Maintainer removed"
+        return removed
+
+    def _link_portfolio_org(self, portfolio_id, org_id):
+        """Record portfolio:org and org:portfolio. Undo the first if the second fails."""
+        if not self._rel_key_ok(portfolio_id) or not self._rel_key_ok(org_id):
+            return {"success": False, "message": "Invalid org relationship id", "status": 400}
+        forward = {"portfolio_id": portfolio_id, "org_id": org_id}
+        first = self.create_rel("portfolio:org", **forward)
+        if not first or not first.get("success"):
+            return first or {
+                "success": False,
+                "message": "Could not relate the org to the portfolio",
+                "status": 500,
+            }
+        second = self.create_rel("org:portfolio", **forward)
+        if not second or not second.get("success"):
+            self.delete_rel("portfolio:org", **forward)
+            return second or {
+                "success": False,
+                "message": "Could not relate the org to the portfolio",
+                "status": 500,
+            }
+        return {"success": True, "message": "Org related to portfolio", "status": 200}
+
+    def _list_partition(self, index):
+        items = []
+        seen = set()
+        lastkey = None
+        while True:
+            response = self.AUM.list_entity(index, limit=1000, lastkey=lastkey)
+            if not response or not response.get("success"):
+                return response or {
+                    "success": False,
+                    "message": "Could not list entities",
+                    "status": 500,
+                }
+            document = response.get("document") or {}
+            page = document.get("items") or []
+            added = 0
+            for item in page:
+                ident = (item or {}).get("_id")
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                items.append(item)
+                added += 1
+            next_key = document.get("lastkey")
+            if not next_key or next_key == lastkey or added == 0:
+                break
+            lastkey = next_key
+        return {"success": True, "items": items, "status": 200}
+
+    def _request_present(self):
+        try:
+            from flask import has_request_context
+            return bool(has_request_context())
+        except Exception:
+            return False
+
+    def _known_owners(self, portfolio):
+        """Owners already recorded on a rel row. owner_id is only a lookup hint."""
+        portfolio_id = portfolio.get("_id")
+        owners = set()
+        listed = self.list_rel("portfolio:user", portfolio_id=portfolio_id)
+        if not listed or not listed.get("success"):
+            return listed or {
+                "success": False,
+                "message": "Could not list owners",
+                "status": 500,
+            }
+        for item in (listed.get("document") or {}).get("items") or []:
+            user_id = str((item or {}).get("rel") or "")
+            if self._rel_key_ok(user_id):
+                owners.add(user_id)
+        owner_id = str(portfolio.get("owner_id") or "").strip()
+        if self._rel_key_ok(owner_id):
+            forward = self.get_rel(
+                "user:portfolio",
+                user_id=owner_id,
+                portfolio_id=portfolio_id,
+            )
+            if forward and forward.get("success"):
+                owners.add(owner_id)
+        return {"success": True, "owners": owners, "status": 200}
+
+    def backfill_ownership(self):
+        """Finish a one-sided ownership pair. Never create the first owner.
+
+        A portfolio with no ownership row stays without one, whatever
+        owner_id says. A call made during a request is refused.
+        """
+        if self._request_present():
+            return {"success": False, "message": "Unauthorized", "status": 403}
+        portfolios = self._list_partition("irn:entity:portfolio:*")
+        if not portfolios.get("success"):
+            return portfolios
+        written = []
+        skipped = []
+        orgs_linked = []
+        for portfolio in portfolios.get("items") or []:
+            if entity_is_deleted(portfolio):
+                continue
+            portfolio_id = portfolio.get("_id")
+            if not self._rel_key_ok(portfolio_id):
+                skipped.append(portfolio_id)
+                continue
+            known = self._known_owners(portfolio)
+            if not known.get("success"):
+                return known
+            owners = known.get("owners") or set()
+            if not owners:
+                skipped.append(portfolio_id)
+                continue
+            repaired = False
+            failed = False
+            for user_id in owners:
+                forward = self.get_rel(
+                    "user:portfolio",
+                    user_id=user_id,
+                    portfolio_id=portfolio_id,
+                )
+                reverse = self.get_rel(
+                    "portfolio:user",
+                    user_id=user_id,
+                    portfolio_id=portfolio_id,
+                )
+                if forward.get("success") and reverse.get("success"):
+                    continue
+                # Put only the missing side. A failed put must not delete the side
+                # that already names this owner.
+                if not forward.get("success"):
+                    recorded = self._put_exclusive_rel(
+                        "irn:rel:user:portfolio:" + user_id + ":*",
+                        portfolio_id,
+                    )
+                    if not recorded or not recorded.get("success"):
+                        skipped.append(portfolio_id)
+                        failed = True
+                        break
+                    repaired = True
+                if not reverse.get("success"):
+                    recorded = self._put_exclusive_rel(
+                        "irn:rel:portfolio:user:" + portfolio_id + ":*",
+                        user_id,
+                    )
+                    if not recorded or not recorded.get("success"):
+                        skipped.append(portfolio_id)
+                        failed = True
+                        break
+                    repaired = True
+            if failed:
+                continue
+            if repaired:
+                written.append(portfolio_id)
+            listed = self._list_partition(
+                "irn:entity:portfolio/org:" + portfolio_id + "/*"
+            )
+            if not listed.get("success"):
+                return listed
+            for org in listed.get("items") or []:
+                if entity_is_deleted(org):
+                    continue
+                org_id = org.get("_id")
+                if not self._rel_key_ok(org_id):
+                    continue
+                org_forward = self.get_rel(
+                    "portfolio:org",
+                    portfolio_id=portfolio_id,
+                    org_id=org_id,
+                )
+                org_reverse = self.get_rel(
+                    "org:portfolio",
+                    portfolio_id=portfolio_id,
+                    org_id=org_id,
+                )
+                if org_forward.get("success") and org_reverse.get("success"):
+                    continue
+                linked = self._link_portfolio_org(portfolio_id, org_id)
+                if linked.get("success"):
+                    orgs_linked.append(org_id)
+        return {
+            "success": True,
+            "message": "Ownership backfill completed",
+            "status": 200,
+            "document": {
+                "written": written,
+                "skipped": skipped,
+                "orgs": orgs_linked,
+            },
+        }
 
     def create_rel(self,reltype,**data): 
+
+        if reltype in ("user:portfolio", "portfolio:user"):
+            return {
+                "success": False,
+                "message": "Ownership rels are not written here.",
+                "status": 400,
+            }
+        if reltype in ("user:maintainer", "portfolio:maintainer"):
+            return {
+                "success": False,
+                "message": "Maintainer rels are not written here.",
+                "status": 400,
+            }
    
         if reltype == 'team:portfolio': #One to Many
             index = 'irn:rel:team:portfolio:' + data['team_id'] + ':*'
@@ -2427,6 +2940,14 @@ class AuthController:
             index = 'irn:rel:team:access:' + data['team_id'] + ':*'
             rel = data['user_id']
 
+        elif reltype == 'portfolio:org':
+            index = 'irn:rel:portfolio:org:' + data['portfolio_id'] + ':*'
+            rel = data['org_id']
+
+        elif reltype == 'org:portfolio':
+            index = 'irn:rel:org:portfolio:' + data['org_id'] + ':*'
+            rel = data['portfolio_id']
+
 
         rel_document = {
             'index' : index,
@@ -2448,6 +2969,19 @@ class AuthController:
 
 
     def delete_rel(self,reltype,**data): 
+
+        if reltype in ("user:portfolio", "portfolio:user"):
+            return {
+                "success": False,
+                "message": "Ownership rels are not written here.",
+                "status": 400,
+            }
+        if reltype in ("user:maintainer", "portfolio:maintainer"):
+            return {
+                "success": False,
+                "message": "Maintainer rels are not written here.",
+                "status": 400,
+            }
    
         if reltype == 'team:portfolio': #One to Many
             index = 'irn:rel:team:portfolio:' + data['team_id'] + ':*'
@@ -2540,6 +3074,14 @@ class AuthController:
         elif reltype == 'team:access':
             index = 'irn:rel:team:access:' + data['team_id'] + ':*'
             rel = data['user_id']
+
+        elif reltype == 'portfolio:org':
+            index = 'irn:rel:portfolio:org:' + data['portfolio_id'] + ':*'
+            rel = data['org_id']
+
+        elif reltype == 'org:portfolio':
+            index = 'irn:rel:org:portfolio:' + data['org_id'] + ':*'
+            rel = data['portfolio_id']
 
 
         rel_document = {
@@ -2637,6 +3179,30 @@ class AuthController:
             index = 'irn:rel:hash:team:' + data['hash'] + ':*'
             rel = data['team_id']
 
+        elif reltype == 'user:portfolio':
+            index = 'irn:rel:user:portfolio:' + data['user_id'] + ':*'
+            rel = data['portfolio_id']
+
+        elif reltype == 'portfolio:user':
+            index = 'irn:rel:portfolio:user:' + data['portfolio_id'] + ':*'
+            rel = data['user_id']
+
+        elif reltype == 'user:maintainer':
+            index = 'irn:rel:user:maintainer:' + data['user_id'] + ':*'
+            rel = data['portfolio_id']
+
+        elif reltype == 'portfolio:maintainer':
+            index = 'irn:rel:portfolio:maintainer:' + data['portfolio_id'] + ':*'
+            rel = data['user_id']
+
+        elif reltype == 'portfolio:org':
+            index = 'irn:rel:portfolio:org:' + data['portfolio_id'] + ':*'
+            rel = data['org_id']
+
+        elif reltype == 'org:portfolio':
+            index = 'irn:rel:org:portfolio:' + data['org_id'] + ':*'
+            rel = data['portfolio_id']
+
             
         self.logger.debug('Rel to Get > '+index+rel)
         response = self.AUM.get_rel(index,rel)
@@ -2722,6 +3288,24 @@ class AuthController:
 
         elif reltype == 'team:access':
             index = 'irn:rel:team:access:' + data['team_id'] + ':*'
+
+        elif reltype == 'user:portfolio':
+            index = 'irn:rel:user:portfolio:' + data['user_id'] + ':*'
+
+        elif reltype == 'portfolio:user':
+            index = 'irn:rel:portfolio:user:' + data['portfolio_id'] + ':*'
+
+        elif reltype == 'user:maintainer':
+            index = 'irn:rel:user:maintainer:' + data['user_id'] + ':*'
+
+        elif reltype == 'portfolio:maintainer':
+            index = 'irn:rel:portfolio:maintainer:' + data['portfolio_id'] + ':*'
+
+        elif reltype == 'portfolio:org':
+            index = 'irn:rel:portfolio:org:' + data['portfolio_id'] + ':*'
+
+        elif reltype == 'org:portfolio':
+            index = 'irn:rel:org:portfolio:' + data['org_id'] + ':*'
 
 
         self.logger.debug('List Rels > '+index)
@@ -3011,7 +3595,14 @@ class AuthController:
             return response_1
         else:
             transaction.append(response_1)
-        
+
+        owned = self._write_ownership(kwargs.get('user_id'), response_1['document']['_id'])
+        self.logger.debug('Step 1b: Recording portfolio ownership')
+        self.logger.debug(owned)
+        if not owned.get('success'):
+            owned['message'] = owned.get('message') or 'Could not record ownership'
+            return owned
+        transaction.append(owned)
 
         
         self.logger.debug('Step 2: SKIPPED')
@@ -3265,7 +3856,7 @@ class AuthController:
 
         self.logger.debug('Step 1: Creating new org')
         self.logger.debug(response_1)
-        # Org documents explicitly relate to Portfolios. That's why we don't need a Portfolio:Orgs rel.
+        # The org entity index places the org under the portfolio. The rel is the edge a caller can walk.
 
         if not response_1['success']:
             response_1['message'] = 'Could not create Org'                
@@ -3273,8 +3864,16 @@ class AuthController:
         else:
             transaction.append(response_1)
 
-
-
+        linked = self._link_portfolio_org(
+            kwargs['portfolio_id'],
+            response_1['document']['_id'],
+        )
+        self.logger.debug('Step 2: Relating org to portfolio')
+        self.logger.debug(linked)
+        if not linked.get('success'):
+            linked['message'] = linked.get('message') or 'Could not relate the org to the portfolio'
+            return linked
+        transaction.append(linked)
 
         #All went good, Summarize Transaction Success 
         self.logger.debug('End of Funnel ')
@@ -3842,6 +4441,9 @@ class AuthController:
     @coalesced_trees
     def remove_portfolio_funnel(self, **kwargs):
         self.logger.debug('Initiating DELETE PORTFOLIO FUNNEL')
+        denied = self._owner_guard(kwargs.get('portfolio_id'), kwargs.get('user_id'))
+        if denied:
+            return denied
         return self._soft_delete_entity(
             'portfolio',
             portfolio_id=kwargs.get('portfolio_id'),
@@ -3850,6 +4452,9 @@ class AuthController:
     @coalesced_trees
     def remove_org_funnel(self,**kwargs):
         self.logger.debug('Initiating DELETE ORG FUNNEL')
+        denied = self._maintainer_guard(kwargs.get('portfolio_id'), kwargs.get('user_id'))
+        if denied:
+            return denied
         return self._soft_delete_entity(
             'org',
             portfolio_id=kwargs.get('portfolio_id'),
@@ -4345,6 +4950,10 @@ class AuthController:
             "status" :400
             }
 
+        denied = self._maintainer_guard(portfolio_id, kwargs.get('user_id'))
+        if denied:
+            return denied
+
         #1. Delete the tool entity row (live and any unentity archive).
         #   Data rings are not touched. Missing entity is ok: still drop rels.
         #   A portfolio or org row is refused and its relationships stay.
@@ -4399,6 +5008,13 @@ class AuthController:
             result['status'] = 400             
             return result
 
+        denied = self._maintainer_guard(
+            self._portfolio_id_for_team(kwargs['team_id']),
+            kwargs.get('user_id'),
+        )
+        if denied:
+            return denied
+
         method = kwargs.get('method')
         entity_id = kwargs['tool_id']
         _found, write_kinds = self._installable_write_kinds(
@@ -4433,6 +5049,13 @@ class AuthController:
                 "message": "Invalid role_id",
                 "status": 400,
             }
+
+        denied = self._maintainer_guard(
+            self._portfolio_id_for_team(kwargs['team_id']),
+            kwargs.get('user_id'),
+        )
+        if denied:
+            return denied
 
         method = kwargs.get('method')
         entity_id = kwargs['tool_id']
@@ -4474,6 +5097,13 @@ class AuthController:
             result['status'] = 400             
             return result
 
+        denied = self._maintainer_guard(
+            self._portfolio_id_for_team(kwargs['team_id']),
+            kwargs.get('user_id'),
+        )
+        if denied:
+            return denied
+
         method = kwargs.get('method')
         entity_id = kwargs['tool_id']
         _found, write_kinds = self._installable_write_kinds(
@@ -4492,6 +5122,9 @@ class AuthController:
 
     def create_installable_org_rel(self, portfolio_id, team_id, entity_id, org_id):
         """Create team/<kind>:org using whichever catalog the id lives in."""
+        denied = self._maintainer_guard(portfolio_id)
+        if denied:
+            return denied
         _found, write_kinds = self._installable_write_kinds(portfolio_id, entity_id)
         return self._apply_installable_rels(
             "POST",

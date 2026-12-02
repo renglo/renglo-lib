@@ -37,6 +37,18 @@ class _RelTable:
             "status": 200,
         }
 
+    def get_rel(self, index, rel):
+        for row in self.rows:
+            if row["index"] == index and row["rel"] == rel:
+                return {"success": True, "document": row, "status": 200}
+        return {"success": False, "message": "Entity not found", "status": 404}
+
+    def create_rel_exclusive(self, **document):
+        existing = self.get_rel(document["index"], document["rel"])
+        if existing.get("success"):
+            return {"success": True, "document": document, "status": 200}
+        return self.create_rel(**document)
+
 
 def _controller(store=None):
     store = store or _RelTable()
@@ -125,6 +137,7 @@ class OpenJoinCodeTests(unittest.TestCase):
 
     def test_new_portfolio_admin_team_is_named_and_separate(self):
         controller = _controller()
+        store = controller.AUM
         created = []
         rels = []
 
@@ -141,6 +154,14 @@ class OpenJoinCodeTests(unittest.TestCase):
         self.assertIn(("team", "Northstar Admin", "team-new"), created)
         memberships = [data for reltype, data in rels if reltype == "user:team"]
         self.assertEqual(memberships, [{"user_id": "user-1", "team_id": "team-new"}])
+        self.assertIn(
+            {"index": "irn:rel:user:portfolio:user-1:*", "rel": "portfolio-new"},
+            store.rows,
+        )
+        self.assertIn(
+            {"index": "irn:rel:portfolio:user:portfolio-new:*", "rel": "user-1"},
+            store.rows,
+        )
 
     def test_staff_membership_does_not_select_another_portfolios_admin(self):
         admin, staff = AuthController._pick_core_teams("Northstar", [
