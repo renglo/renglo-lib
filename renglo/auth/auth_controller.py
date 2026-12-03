@@ -5084,7 +5084,8 @@ class AuthController:
             kinds=kinds,
             role_id=role_id,
         )
-
+    
+    
     def assign_team_tool_orgs(self,**kwargs):
         
         result = {}

@@ -247,8 +247,8 @@ class SchdController(SchdScheduleMixin):
             # We override portfolio, org and extension that might come in the payload.
             payload['portfolio'] = portfolio
             payload['org'] = org
-            payload['tool'] = resolved_extension
-
+            payload['tool'] = resolved_extension 
+                
             response = {'success':False,'output':[]}
             
             # A peer-placed extension runs on that peer. A hub-placed one stays in-process.
@@ -300,15 +300,9 @@ class SchdController(SchdScheduleMixin):
                         }, {'success': True, 'output': formatted_output}, include_stack)
                 else:
                     print(f'Peer placement for {resolved_extension} is off, using in-process handler')
-                    response = self.SHL.load_and_run(
-                        f'{resolved_extension}/{handler}',
-                        payload=payload,
-                    )
+                    response = self.SHL.load_and_run(f'{resolved_extension}/{handler}', payload=payload)
             else:
-                response = self.SHL.load_and_run(
-                    f'{resolved_extension}/{handler}',
-                    payload=payload,
-                )
+                response = self.SHL.load_and_run(f'{resolved_extension}/{handler}', payload=payload)
 
             # Handle internal handler response (SchdLoader format).
             # When load_and_run fails (e.g. exception), response['output'] can be a string, not a dict.
