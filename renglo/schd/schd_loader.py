@@ -1,5 +1,6 @@
 from renglo.logger import get_logger
-from renglo.runtime import apply_handler_invocation_context
+from renglo.runtime import AUTH_ROLES_PAYLOAD_KEY, apply_handler_invocation_context
+from renglo.schd.handler_roles import role_denial
 import importlib
 import os
 import sys
@@ -219,6 +220,17 @@ class SchdLoader:
                     }
     
             else:
+                # Roles already on the call. No key means cron, ingress, or a job.
+                if isinstance(payload, dict) and AUTH_ROLES_PAYLOAD_KEY in payload:
+                    denied = role_denial(instance, payload.get(AUTH_ROLES_PAYLOAD_KEY))
+                    if denied:
+                        return {
+                            'success': False,
+                            'action': func_name,
+                            'error': denied.get('error'),
+                            'output': denied.get('error'),
+                            'status': denied.get('status', 403),
+                        }
                 if hasattr(instance, "run"):       
                     result = instance.run(payload)  # Pass payload to run
                 else:
