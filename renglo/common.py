@@ -302,7 +302,8 @@ def load_config():
     # names) should come from env_config.py, Stack-B runtime exports, or the
     # prefix merge below — not hardcoded extension vocabulary here.
     env_var_keys = [
-        'WL_NAME', 'BASE_URL', 'FE_BASE_URL', 'INVITE_FE_BASE_URL', 'DOC_BASE_URL',
+        'WL_NAME', 'CLOUD', 'KEY_VAULT_URL',
+        'BASE_URL', 'FE_BASE_URL', 'INVITE_FE_BASE_URL', 'DOC_BASE_URL',
         'FROM_EMAIL',
         'AWS_REGION', 'ROLE_ARN', 'EVENTBRIDGE_EMULATOR_URL', 'PEER_EMULATOR_URL',
         'DYNAMODB_ENTITY_TABLE', 'DYNAMODB_BLUEPRINT_TABLE', 'DYNAMODB_RINGDATA_TABLE',

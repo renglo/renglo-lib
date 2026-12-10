@@ -32,4 +32,9 @@ renglo = ["chat/blueprints/*.json", "blueprint/jsonschema/*.json"]
 
 [tool.renglo]
 platform = "0.1.18"
+# Declared for a later Azure install. Nothing reads this list yet.
+azure-dependencies = [
+    "azure-identity==1.27.1",
+    "azure-keyvault-secrets==4.12.0",
+]
 
