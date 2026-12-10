@@ -1,7 +1,7 @@
 """AWS Secrets Manager submodel of SecretsModel.
 
-Secret names are ``{WL_NAME}/{logical}``. A second put updates the same secret
-instead of creating another one.
+Secret names are ``{WL_NAME}/{portfolio}/{org}/{logical}``. A second put
+updates the same secret instead of creating another one.
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ class SecretsModel:
             return boto3.client("secretsmanager", region_name=region)
         return boto3.client("secretsmanager")
 
-    def _cloud_name(self, name: str) -> tuple[str, str]:
-        return scoped_name(self.config, name, cloud="aws")
+    def _cloud_name(self, portfolio: str, org: str, name: str) -> tuple[str, str]:
+        return scoped_name(self.config, portfolio, org, name, cloud="aws")
 
     def _require_value(self, value: str) -> str:
         if not isinstance(value, str) or value == "":
@@ -45,8 +45,8 @@ class SecretsModel:
             raise ValueError("secret value is too long")
         return value
 
-    def put(self, name: str, value: str) -> str:
-        logical, cloud_name = self._cloud_name(name)
+    def put(self, portfolio: str, org: str, name: str, value: str) -> str:
+        logical, cloud_name = self._cloud_name(portfolio, org, name)
         secret = self._require_value(value)
         client = self._client()
         try:
@@ -57,8 +57,8 @@ class SecretsModel:
             client.put_secret_value(SecretId=cloud_name, SecretString=secret)
         return logical
 
-    def get(self, name: str) -> str:
-        _logical, cloud_name = self._cloud_name(name)
+    def get(self, portfolio: str, org: str, name: str) -> str:
+        _logical, cloud_name = self._cloud_name(portfolio, org, name)
         try:
             response = self._client().get_secret_value(SecretId=cloud_name)
         except ClientError as exc:
@@ -70,8 +70,8 @@ class SecretsModel:
             raise ValueError("secret does not contain a string value")
         return text
 
-    def delete(self, name: str) -> None:
-        _logical, cloud_name = self._cloud_name(name)
+    def delete(self, portfolio: str, org: str, name: str) -> None:
+        _logical, cloud_name = self._cloud_name(portfolio, org, name)
         try:
             self._client().delete_secret(SecretId=cloud_name, RecoveryWindowInDays=7)
         except ClientError as exc:
