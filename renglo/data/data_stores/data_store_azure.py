@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -48,6 +49,21 @@ def strip_system(document: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
     if not isinstance(document, dict):
         return document
     return {key: value for key, value in document.items() if key not in SYSTEM_FIELDS}
+
+
+def _json_ready(value: Any) -> Any:
+    """Cosmos encodes the document with json.dumps, which rejects Decimal."""
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _json_ready(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, tuple):
+        return [_json_ready(item) for item in value]
+    return value
 
 
 def _safe_name(path: str) -> str:
@@ -124,14 +140,9 @@ def _conflict(exc: BaseException) -> bool:
 def _match(etag):
     if not etag:
         return {}
-    kwargs = {"etag": etag}
-    try:
-        from azure.cosmos import MatchConditions
-    except ImportError:
-        kwargs["match_condition"] = "IfNotModified"
-    else:
-        kwargs["match_condition"] = MatchConditions.IfNotModified
-    return kwargs
+    from azure.core import MatchConditions
+
+    return {"etag": etag, "match_condition": MatchConditions.IfNotModified}
 
 
 def _precondition(exc: BaseException) -> bool:
@@ -273,7 +284,7 @@ class DocumentStore:
         if not isinstance(sort_value, str) or sort_value == "":
             raise ValueError(f"{self.sort_key} must be a non-empty string")
         body["id"] = cosmos_id(sort_value)
-        return body
+        return _json_ready(body)
 
     def get(self, partition, sort):
         document, _etag = self.read(partition, sort)

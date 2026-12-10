@@ -106,13 +106,13 @@ class TimeSeriesController:
         invalid = self._validate_target("query", portfolio, org, key)
         if invalid:
             return invalid
-        dimensions = list(dimensions or [])
+        exact_dimensions = None if dimensions is None else list(dimensions)
         try:
             if start or end:
                 if not start or not end:
                     return _fail("query", "start and end are required together", 400)
                 documents = self.TSM.query_range(
-                    portfolio, org, key, start, end, dimensions
+                    portfolio, org, key, start, end, exact_dimensions
                 )
                 if resolution:
                     documents = [

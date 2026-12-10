@@ -14,14 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from renglo.schd.peer_config import (  # noqa: E402
+    get_peer_route,
+    peer_routing_enabled,
+    _routes_for_stage,
+)
+from renglo.schd.peers.peer_aws import (  # noqa: E402
     get_ecs_config,
     get_lambda_config,
-    get_peer_route,
-    load_extension_config,
-    peer_routing_enabled,
     resolve_handlers_docker_image_base,
     _resolve_handlers_lambda_function_name,
-    _routes_for_stage,
 )
 
 LAB_ARN = "arn:aws:lambda:us-east-1:123:function:arbitium0813-peer-lab"
@@ -160,7 +161,7 @@ class PeerRoutingTests(unittest.TestCase):
         self.assertEqual(lab["cluster"], "arbitium0813-peer-lab")
         self.assertEqual(triage["cluster"], "arbitium0813-peer-triage")
         self.assertEqual(triage["region"], "eu-west-1")
-        self.assertEqual(load_extension_config("arbitiumtriage")["lambda_region"], "eu-west-1")
+        self.assertEqual(get_lambda_config("arbitiumtriage")["region"], "eu-west-1")
 
     def test_two_handles_same_peer(self) -> None:
         os.environ["PEER_EXTENSIONS"] = "arbitiumlab,other"

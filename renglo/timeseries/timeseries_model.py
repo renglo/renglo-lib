@@ -28,6 +28,7 @@ from renglo.timeseries.keys import (
     metric_index,
     month_of,
     query_prefix,
+    prefix_limit,
     year_of,
 )
 
@@ -148,14 +149,30 @@ class TimeSeriesModel:
         return documents
 
     def query_range(self, portfolio, org, key, start, end, dimensions=None):
-        dimensions = list(dimensions or [])
+        """Return documents from start through end.
+
+        With no dimensions, the bound is a sort-key prefix. ``2026`` through
+        ``2026`` is the same match as a period of ``2026``: every longer key,
+        including day documents and their coordinates. A list of dimensions,
+        including an empty one, keeps only that exact branch.
+        """
         index = make_index(portfolio, org, key)
-        low = metric_index(start, dimensions, 0)
-        high = metric_index(end, dimensions, 0) + "#\uffff"
+        if dimensions is None:
+            shared = _common_prefix(start, end)
+            ceiling = prefix_limit(end)
+            found = self._query_prefix(index, shared) if shared else self._collect(index)
+            return [
+                item
+                for item in found
+                if start <= str(item.get("metric_index") or "") < ceiling
+            ]
+        bounded = list(dimensions)
+        low = metric_index(start, bounded, 0)
+        high = metric_index(end, bounded, 0) + "#\uffff"
         return [
             item
             for item in self._query_between(index, low, high)
-            if list(item.get("dimensions") or []) == dimensions
+            if list(item.get("dimensions") or []) == bounded
         ]
 
     def reconcile(self, portfolio, org, key, dimensions=None, period=None):
@@ -311,6 +328,15 @@ class TimeSeriesModel:
             items.extend(page or [])
             if not start:
                 return items
+
+
+def _common_prefix(left: str, right: str) -> str:
+    count = 0
+    for one, two in zip(left, right):
+        if one != two:
+            break
+        count += 1
+    return left[:count]
 
 
 def _is_conditional(exc) -> bool:

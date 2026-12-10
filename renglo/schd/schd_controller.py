@@ -9,7 +9,8 @@ from renglo.auth.authorize import authorize
 from renglo.schd.schd_loader import SchdLoader
 from renglo.schd.schd_model import SchdModel
 from renglo.schd.schd_schedule import SchdScheduleMixin
-from renglo.schd.peer_config import placed_on_peer, peer_is_active, get_ecs_config, get_async_s3_config
+from renglo.schd.peer_config import placed_on_peer, peer_is_active
+from renglo.schd.peer_model import PeerModel
 from renglo.schd.ingress_worker import try_invoke_async_ingress_worker
 from renglo.schd.peer_runner import (
     run_peer_handler,
@@ -28,7 +29,6 @@ from renglo.schd.channel_reply import reply_route
 from datetime import datetime
 
 import json
-import os
 import threading
 import uuid
 
@@ -469,13 +469,11 @@ class SchdController(SchdScheduleMixin):
         payload["org"] = org
         payload["tool"] = resolved_extension
 
-        s3_cfg = get_ecs_config(resolved_extension) if placed_on_peer(resolved_extension) else None
-        if not s3_cfg:
-            s3_cfg = get_async_s3_config(resolved_extension)
-        if not s3_cfg:
+        storage = PeerModel().storage_config(resolved_extension)
+        if not storage:
             return {
                 "success": False,
-                "error": "Async requires ECS_RESULTS_BUCKET or ECS config for result storage",
+                "error": "Async requires result storage for this handler",
             }
 
         if placed_on_peer(resolved_extension) and peer_is_active(resolved_extension):
@@ -557,7 +555,7 @@ class SchdController(SchdScheduleMixin):
         if lambda_result.get("success"):
             return lambda_result
 
-        if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        if not PeerModel().on_remote():
             local_result = self._handler_async_start_impl(
                 portfolio,
                 org,
@@ -572,12 +570,12 @@ class SchdController(SchdScheduleMixin):
 
         return {
             "success": False,
-            "error": "Could not start async ingress worker (Lambda invoke, peer ECS, or local async)",
+            "error": "Could not start async ingress worker",
         }
 
     @authorize(resource="tool", tool_id_param="extension")
     def handler_call_async_start(self, portfolio, org, extension, handler, payload):
-        """Start an async handler job. In-process, local Docker, or the peer ECS task."""
+        """Start an async handler job. In-process, local Docker, or the peer task."""
         action = "handler_call_async_start"
         payload = dict(payload or {})
         auth_ctx = getattr(self, "_auth_context", None) or {}

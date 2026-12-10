@@ -1,7 +1,7 @@
 """
 Run a handler for an extension placed on a peer.
 
-Local Docker is the laptop path. A remote call invokes that peer's Lambda.
+Local Docker is the laptop path. A remote call goes through peer compute.
 Hub-placed extensions do not come through here; SchdLoader runs them in-process.
 """
 
@@ -15,11 +15,9 @@ from typing import Dict, Any, Optional
 from pathlib import Path
 
 from renglo.schd.peer_config import (
-    get_lambda_config,
     get_local_config,
+    get_peer_route,
     peer_is_active,
-    get_ecs_config,
-    get_async_s3_config,
     prefer_local_docker_tag,
 )
 
@@ -76,48 +74,20 @@ def _windows_local_only_error(image_local: str, image_latest: str, build_hint: s
     }
 
 
-def _ecs_run_task_params(ecs_cfg: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any]:
-    """Build kwargs for boto3 ecs.run_task from merged ECS config (Fargate or EC2)."""
-    launch = str(ecs_cfg.get("launch_type") or "fargate").upper()
-    network_mode = str(ecs_cfg.get("network_mode") or "awsvpc").lower()
-    params: Dict[str, Any] = {
-        "cluster": ecs_cfg["cluster"],
-        "taskDefinition": ecs_cfg["task_definition"],
-        "overrides": overrides,
-    }
-    if launch not in ("FARGATE", "EC2"):
-        launch = "FARGATE"
-    params["launchType"] = launch
-    if launch == "FARGATE" or (launch == "EC2" and network_mode == "awsvpc"):
-        params["networkConfiguration"] = {
-            "awsvpcConfiguration": {
-                "subnets": ecs_cfg["subnets"],
-                "securityGroups": ecs_cfg["security_groups"],
-                "assignPublicIp": "ENABLED",
-            }
-        }
-    return params
 from renglo.common import load_config
 
 
 def is_running_locally() -> bool:
-    """
-    Determine if we're running in a local environment vs Lambda.
-    
-    Returns:
-        True if running locally, False if in Lambda
-    """
-    # Check for Lambda environment variable
-    if os.getenv('AWS_LAMBDA_FUNCTION_NAME'):
-        return False
-    
-    # Default to local if we can't determine
-    return True
+    """True on a laptop. False when this process is the hub's remote compute."""
+    try:
+        return not _peer().on_remote()
+    except Exception:
+        return True
 
 
 def use_dev_docker(extension_name: str) -> bool:
     """
-    Check if the extension should use local Docker instead of Lambda.
+    Check if the extension should use local Docker instead of remote peer compute.
     
     ``PEER_USE_DEV_DOCKER`` is a comma-separated list of handles that use local
     Docker on a laptop. ``EXTERNAL_HANDLERS_USE_DEV_DOCKER`` is the previous name.
@@ -180,7 +150,7 @@ def load_config_for_docker() -> Dict[str, Any]:
     """
     Load configuration using the stable load_config() function from renglo.common.
     
-    This is used to pass config to Docker containers and Lambda functions.
+    This is used to pass config to Docker containers and remote peer compute.
     Uses the same stable function that handlers use, ensuring consistency.
     
     Returns:
@@ -273,8 +243,6 @@ def call_local_docker_handler(
     }
     event_json = json.dumps(event)
     
-    # Prepare AWS credentials
-    aws_dir = os.path.expanduser('~/.aws')
     docker_args = [
         'docker', 'run', '--rm',
         '--platform', run_platform,
@@ -282,20 +250,7 @@ def call_local_docker_handler(
         '-v', f'{full_package_path}:/package',
         '-w', '/package'
     ]
-    
-    # Mount AWS credentials if available
-    if os.path.isdir(aws_dir):
-        docker_args.extend(['-v', f'{aws_dir}:/root/.aws:ro'])
-    
-    # Pass AWS environment variables
-    aws_env_vars = [
-        'AWS_PROFILE', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
-        'AWS_SESSION_TOKEN', 'AWS_DEFAULT_REGION', 'AWS_REGION'
-    ]
-    for env_var in aws_env_vars:
-        value = os.getenv(env_var)
-        if value:
-            docker_args.extend(['-e', f'{env_var}={value}'])
+    _append_peer_runtime(docker_args)
     
     # Pass configuration environment variables into the container
     # Load config from RENGLO_CONFIG_PATH / env_config.py / environment variables
@@ -358,15 +313,15 @@ log("=" * 60)
 # renglo and deps are installed in the image at /build/output (see build_lambda_package.sh)
 sys.path.insert(0, '/build/output')
 sys.path.insert(0, '/package')
-from lambda_router import lambda_handler
+from handlers_router import handle
 
 event_str = {event_json!r}
 log(f"Event received: {{event_str[:200]}}...")  # Log first 200 chars
 event = json.loads(event_str)
 
 try:
-    log("Calling lambda_handler...")
-    result = lambda_handler(event, None)
+    log("Calling handle...")
+    result = handle(event, None)
     log("Handler execution completed")
     
     # Normalize the result before JSON serialization
@@ -522,7 +477,7 @@ PYTHON_SCRIPT"""
 
 
 def _peer_emulator_url() -> str:
-    """Local stand-in for a peer Lambda. Unset means invoke AWS."""
+    """Local stand-in for a peer. Unset means call the deployed peer."""
     url = (os.getenv("PEER_EMULATOR_URL") or "").strip()
     if not url:
         try:
@@ -541,7 +496,7 @@ def invoke_peer_event(
     payload: Dict[str, Any],
     completion: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Fire-and-forget invoke of the peer Lambda that owns this extension.
+    """Start a peer handler and return once the peer has accepted it.
 
     The hub does not wait. The peer writes the session when the handler finishes.
     """
@@ -580,31 +535,7 @@ def invoke_peer_event(
             }
         return {'success': True, 'status': response.status_code}
 
-    config = get_lambda_config(extension_name)
-    if not config:
-        return {
-            'success': False,
-            'error': f'No peer Lambda for extension: {extension_name}'
-        }
-    try:
-        response = _peer().invoke(
-            config['function_name'],
-            event,
-            'Event',
-            config['region'],
-        )
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Failed to invoke peer Lambda: {str(e)}'
-        }
-    status = int(response.get('StatusCode') or 0)
-    if status not in (202, 200):
-        return {
-            'success': False,
-            'error': f'Peer invoke was not accepted (status {status})'
-        }
-    return {'success': True, 'status': status}
+    return _peer().start(get_peer_route(extension_name), event, extension_name)
 
 
 def call_lambda_handler(
@@ -612,140 +543,12 @@ def call_lambda_handler(
     handler_name: str,
     payload: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """
-    Call a handler via AWS Lambda.
-    
-    This is loosely based on test_lambda_handler.py but is extension-agnostic.
-    It uses the extension's configuration to determine Lambda function name and region.
-    
-    Args:
-        extension_name: Name of the extension
-        handler_name: Name of the handler to invoke
-        payload: Payload to pass to the handler
-        
-    Returns:
-        Response dict with 'success', 'output', etc.
-    """
-    config = get_lambda_config(extension_name)
-    if not config:
-        return {
-            'success': False,
-            'error': f'No Lambda configuration found for extension: {extension_name}'
-        }
-    
-    function_name = config['function_name']
-    region = config['region']
-    
-    try:
-        peer = _peer()
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Failed to create Lambda client: {str(e)}'
-        }
-    
-    # Prepare the event
+    """Run a handler on the peer and wait for its body."""
     event = {
         'handler': handler_name,
-        'payload': payload
+        'payload': payload,
     }
-    
-    # Note: Lambda environment variables are set at the function level (not per invocation)
-    # They should be configured when the Lambda is deployed (via Zappa's environment_variables
-    # in zappa_settings.json). We check if critical vars are missing and update if needed.
-    # Load config to check/update Lambda function environment variables
-    config = load_config_for_docker()
-    
-    # Check if critical config variables are missing from Lambda function
-    # and update them if needed (only updates once, not on every invocation)
-    try:
-        func_config = peer.function_configuration(function_name, region)
-        current_env = func_config.get('Environment', {}).get('Variables', {})
-        
-        # A function that already has either name is left alone.
-        # This check stays on the explicit value. An inferred {WL_NAME}_* name
-        # is not a value to copy onto the function.
-        from renglo.config_names import LEGACY, setting
-        missing_critical = [
-            key
-            for key in ("DATA_TABLE", "ENTITY_TABLE")
-            if key not in current_env
-            and LEGACY[key] not in current_env
-            and setting(config, key)
-        ]
-        
-        # Check for any other config vars that should be in Lambda but aren't.
-        # IMPORTANT: Do NOT try to set reserved AWS_* keys (like AWS_REGION),
-        # as Lambda will reject updates that attempt to modify them.
-        reserved_env_keys = {
-            'AWS_REGION',
-            'AWS_DEFAULT_REGION',
-            'AWS_EXECUTION_ENV',
-            'AWS_LAMBDA_FUNCTION_NAME',
-            'AWS_LAMBDA_LOG_GROUP_NAME',
-            'AWS_LAMBDA_LOG_STREAM_NAME',
-        }
-        vars_to_update = {
-            k: str(v)
-            for k, v in config.items()
-            if k not in current_env
-            and v is not None
-            and v != ''
-            and k not in reserved_env_keys
-        }
-        
-        if missing_critical:
-            # Update Lambda function environment variables with missing critical vars
-            # Merge with existing env vars to avoid overwriting
-            updated_env = {**current_env, **vars_to_update}
-            peer.update_environment(function_name, region, updated_env)
-            # Wait a moment for the update to propagate
-            import time
-            time.sleep(1)
-            print(f"Updated Lambda function environment variables: {list(vars_to_update.keys())}", file=sys.stderr)
-        elif vars_to_update:
-            # Non-critical vars are missing, but we'll let the function use defaults
-            # or rely on what's configured at deployment time
-            pass
-    except Exception as e:
-        # If we can't check/update env vars, log a warning but continue
-        # The Lambda function should already have env vars configured via deployment
-        print(f"Warning: Could not check/update Lambda environment variables: {e}", file=sys.stderr)
-        print("Note: Ensure Lambda function has environment variables configured via deployment (deploy_input.json)", file=sys.stderr)
-    
-    try:
-        # Invoke the function
-        response = peer.invoke(function_name, event, 'RequestResponse', region)
-        
-        # Read the response
-        response_payload = json.loads(response['Payload'].read())
-        
-        # Check for function errors
-        if 'FunctionError' in response:
-            return {
-                'success': False,
-                'error': f'Lambda function error: {response["FunctionError"]}',
-                'output': response_payload
-            }
-        
-        # Convert Lambda handler response format to SchdLoader format
-        if response_payload.get('statusCode') == 200 and response_payload.get('success'):
-            return {
-                'success': True,
-                'output': response_payload.get('body', {})
-            }
-        else:
-            return {
-                'success': False,
-                'output': response_payload.get('error') or response_payload.get('body', {}),
-                'error': response_payload.get('error', 'Handler execution failed [EHHR]')
-            }
-            
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'Failed to invoke Lambda function: {str(e)}'
-        }
+    return _peer().run(get_peer_route(extension_name), event, extension_name)
 
 
 def call_ecs_handler(
@@ -753,83 +556,8 @@ def call_ecs_handler(
     handler_name: str,
     payload: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """
-    Call a handler via ECS run_task. Payload is written to S3, task reads it and
-    writes result to S3; this function polls for the result.
-    """
-    import uuid
-    import time
-    ecs_cfg = get_ecs_config(extension_name)
-    if not ecs_cfg:
-        return {
-            'success': False,
-            'error': f'No ECS configuration found for extension: {extension_name}. Set ECS_RESULTS_BUCKET and ECS_CLUSTER.'
-        }
-    bucket = ecs_cfg['s3_bucket']
-    region = ecs_cfg['region']
-    payload_prefix = ecs_cfg.get('payload_prefix', 'payloads')
-    result_prefix = ecs_cfg.get('result_prefix', 'results')
-    request_id = str(uuid.uuid4())
-    payload_key = f"{payload_prefix}/{request_id}.json"
-    result_key = f"{result_prefix}/{request_id}.json"
-    event = {'handler': handler_name, 'payload': payload}
-    try:
-        store = _object_store(ecs_cfg)
-        store.put_json(payload_key, event, bucket=bucket, region=region)
-        status_key = f"status/{request_id}.json"
-        overrides = {
-            'containerOverrides': [{
-                'name': 'handler',
-                'environment': [
-                    {'name': 'REQUEST_ID', 'value': request_id},
-                    {'name': 'PAYLOAD_S3_BUCKET', 'value': bucket},
-                    {'name': 'PAYLOAD_S3_KEY', 'value': payload_key},
-                    {'name': 'RESULT_S3_BUCKET', 'value': bucket},
-                    {'name': 'RESULT_S3_KEY', 'value': result_key},
-                    {'name': 'STATUS_S3_BUCKET', 'value': bucket},
-                    {'name': 'STATUS_S3_KEY', 'value': status_key},
-                ]
-            }]
-        }
-        resp = _peer().run_task(region, **_ecs_run_task_params(ecs_cfg, overrides))
-        failures = resp.get('failures', [])
-        if failures:
-            return {
-                'success': False,
-                'error': f'ECS run_task failed: {failures}'
-            }
-        tasks = resp.get('tasks', [])
-        if not tasks:
-            return {'success': False, 'error': 'ECS run_task returned no tasks'}
-        # Poll S3 for result (timeout 15 min, check every 2 s)
-        timeout_sec = 900
-        poll_interval = 2
-        deadline = time.time() + timeout_sec
-        while time.time() < deadline:
-            try:
-                body = store.get_json(result_key, bucket=bucket, region=region)
-                if body is None:
-                    pass
-                elif body.get('statusCode') == 200 and body.get('success'):
-                    return {'success': True, 'output': body.get('body', {})}
-                else:
-                    return {
-                        'success': False,
-                        'output': body.get('error') or body.get('body', {}),
-                        'error': body.get('error', 'ECS handler failed')
-                    }
-            except Exception as e:
-                print(f"ECS result poll error: {e}", file=sys.stderr)
-            time.sleep(poll_interval)
-        return {
-            'success': False,
-            'error': f'Timeout waiting for ECS result (request_id={request_id})'
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'ECS invocation failed: {str(e)}'
-        }
+    """Run a long task on the peer and wait for its body."""
+    return _peer().run_long(extension_name, handler_name, payload)
 
 
 def call_ecs_handler_async(
@@ -837,65 +565,8 @@ def call_ecs_handler_async(
     handler_name: str,
     payload: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """
-    Start an ECS handler and return immediately with request_id and task_id.
-    Used for batch (e.g. lab_batch_processor) so the client can poll result and logs.
-    """
-    import uuid
-    ecs_cfg = get_ecs_config(extension_name)
-    if not ecs_cfg:
-        return {
-            'success': False,
-            'error': f'No ECS configuration found for extension: {extension_name}.'
-        }
-    bucket = ecs_cfg['s3_bucket']
-    region = ecs_cfg['region']
-    payload_prefix = ecs_cfg.get('payload_prefix', 'payloads')
-    result_prefix = ecs_cfg.get('result_prefix', 'results')
-    request_id = str(uuid.uuid4())
-    payload_key = f"{payload_prefix}/{request_id}.json"
-    result_key = f"{result_prefix}/{request_id}.json"
-    status_key = f"status/{request_id}.json"
-    event = {'handler': handler_name, 'payload': payload}
-    try:
-        _object_store(ecs_cfg).put_json(payload_key, event, bucket=bucket, region=region)
-        overrides = {
-            'containerOverrides': [{
-                'name': 'handler',
-                'environment': [
-                    {'name': 'REQUEST_ID', 'value': request_id},
-                    {'name': 'PAYLOAD_S3_BUCKET', 'value': bucket},
-                    {'name': 'PAYLOAD_S3_KEY', 'value': payload_key},
-                    {'name': 'RESULT_S3_BUCKET', 'value': bucket},
-                    {'name': 'RESULT_S3_KEY', 'value': result_key},
-                    {'name': 'STATUS_S3_BUCKET', 'value': bucket},
-                    {'name': 'STATUS_S3_KEY', 'value': status_key},
-                ]
-            }]
-        }
-        resp = _peer().run_task(region, **_ecs_run_task_params(ecs_cfg, overrides))
-        failures = resp.get('failures', [])
-        if failures:
-            return {
-                'success': False,
-                'error': f'ECS run_task failed: {failures}'
-            }
-        tasks = resp.get('tasks', [])
-        if not tasks:
-            return {'success': False, 'error': 'ECS run_task returned no tasks'}
-        task_arn = tasks[0].get('taskArn', '')
-        task_id = task_arn.split('/')[-1] if task_arn else ''
-        return {
-            'success': True,
-            'request_id': request_id,
-            'task_id': task_id,
-        }
-    except Exception as e:
-        return {
-            'success': False,
-            'error': f'ECS invocation failed: {str(e)}'
-        }
-
+    """Start a long task and return request_id and task_id."""
+    return _peer().start_long(extension_name, handler_name, payload)
 
 
 def call_local_docker_handler_async_start(
@@ -903,15 +574,10 @@ def call_local_docker_handler_async_start(
     handler_name: str,
     payload: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """
-    Start a handler in local Docker in async mode: write payload to S3, run container
-    in background with REQUEST_ID and S3 env vars (same as ECS). Container reads
-    payload from S3 and writes result/status to S3. Uses same bucket as ECS/local.
-    """
+    """Start a handler in local Docker and return once the container is running."""
     import uuid
-    s3_cfg = get_ecs_config(extension_name) or get_async_s3_config(extension_name)
-    if not s3_cfg:
-        return {'success': False, 'error': 'No S3 config for batch (set ECS_RESULTS_BUCKET or ECS config)'}
+    if not _peer().storage_config(extension_name):
+        return {'success': False, 'error': 'No object store config for this batch'}
     config = get_local_config(extension_name)
     if not config:
         return {'success': False, 'error': f'No local Docker config for extension: {extension_name}'}
@@ -925,23 +591,18 @@ def call_local_docker_handler_async_start(
     if not workspace_root:
         return {'success': False, 'error': 'Could not determine workspace root'}
 
-    bucket = s3_cfg['s3_bucket']
-    region = s3_cfg['region']
-    payload_prefix = s3_cfg.get('payload_prefix', 'payloads')
-    result_prefix = s3_cfg.get('result_prefix', 'results')
     request_id = str(uuid.uuid4())
-    payload_key = f"{payload_prefix}/{request_id}.json"
-    result_key = f"{result_prefix}/{request_id}.json"
-    status_key = f"status/{request_id}.json"
     event = {'handler': handler_name, 'payload': payload}
-
     try:
-        _object_store(s3_cfg).put_json(payload_key, event, bucket=bucket, region=region)
+        stored = _peer().put_async(extension_name, "payload", request_id, event)
     except Exception as e:
-        return {'success': False, 'error': f'Failed to write payload to S3: {e}'}
+        return {'success': False, 'error': f'Failed to write payload: {e}'}
+    if not stored.get("ok"):
+        return {'success': False, 'error': 'No object store config for this batch'}
+    keys = _peer().async_keys(extension_name, request_id)
 
-    # Use ECS image so container uses S3 entrypoint (read payload from S3, write result to S3)
-    image_latest = config.get('ecs_docker_image', f"{extension_name}-ecs-builder:latest")
+    # The task image reads the payload object and writes the result.
+    image_latest = config.get("task_image") or f"{extension_name}-task:latest"
     base = image_latest.rsplit(':', 1)[0]
     image_local = f"{base}:local"
 
@@ -959,37 +620,28 @@ def call_local_docker_handler_async_start(
             return _windows_local_only_error(image_local, image_latest, build_hint)
         return {
             'success': False,
-            'error': f'Docker image not found. Build ECS image: {image_latest} or {image_local}',
+            'error': f'Docker image not found. Build the task image: {image_latest} or {image_local}',
         }
 
     package_path = config['package_path']
     full_package_path = os.path.join(workspace_root, package_path)
-    aws_dir = os.path.expanduser('~/.aws')
     docker_args = [
         'docker', 'run', '--rm',
         '--platform', run_platform,
-        '-e', f'REQUEST_ID={request_id}',
-        '-e', f'PAYLOAD_S3_BUCKET={bucket}',
-        '-e', f'PAYLOAD_S3_KEY={payload_key}',
-        '-e', f'RESULT_S3_BUCKET={bucket}',
-        '-e', f'RESULT_S3_KEY={result_key}',
-        '-e', f'STATUS_S3_BUCKET={bucket}',
-        '-e', f'STATUS_S3_KEY={status_key}',
         '-v', f'{full_package_path}:/package',
         '-w', '/package',
     ]
-    if os.path.isdir(aws_dir):
-        docker_args.extend(['-v', f'{aws_dir}:/root/.aws:ro'])
-    for env_var in ('AWS_PROFILE', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_DEFAULT_REGION', 'AWS_REGION'):
-        value = os.getenv(env_var)
-        if value:
-            docker_args.extend(['-e', f'{env_var}={value}'])
+    for key, value in _peer().task_container_env(
+        request_id, keys["storage"], keys["payload_key"], keys["result_key"], keys["status_key"]
+    ):
+        docker_args.extend(['-e', f'{key}={value}'])
+    _append_peer_runtime(docker_args)
     config_env = load_config_for_docker()
     for key, value in config_env.items():
         if value is not None and value != '':
             docker_args.extend(['-e', f'{key}={shlex.quote(str(value))}'])
     docker_args.append(docker_image)
-    # Container default entrypoint (e.g. ecs_handler_entrypoint) reads S3 and writes result
+    # The container entrypoint reads the payload object and writes the result.
     try:
         subprocess.Popen(
             docker_args,
@@ -1002,92 +654,69 @@ def call_local_docker_handler_async_start(
     return {'success': True, 'request_id': request_id, 'task_id': None}
 
 
-def _object_store(_s3_cfg: Dict[str, Any]):
-    from renglo.files.files_model import FilesModel
-
-    return FilesModel(config={})
-
-
 def _peer():
     from renglo.schd.peer_model import PeerModel
 
     return PeerModel()
 
 
+def _append_peer_runtime(docker_args: list) -> None:
+    """Mount and forward whatever credentials this cloud's laptop container needs."""
+    peer = _peer()
+    mount = peer.credential_mount()
+    if mount:
+        source, target = mount
+        docker_args.extend(['-v', f'{source}:{target}'])
+    for key, value in peer.credential_env():
+        docker_args.extend(['-e', f'{key}={value}'])
+
+
 def write_async_payload(extension_name: str, request_id: str, event: Dict[str, Any]) -> None:
-    """Write async payload to S3 (payloads/<request_id>.json). Raises on failure."""
-    s3_cfg = get_ecs_config(extension_name) or get_async_s3_config(extension_name)
-    if not s3_cfg:
+    """Write the async payload. Raises when this peer has no result store."""
+    stored = _peer().put_async(extension_name, "payload", request_id, event)
+    if not stored.get("ok"):
         raise RuntimeError('No object store config for batch payload')
-    prefix = s3_cfg.get('payload_prefix', 'payloads')
-    key = f"{prefix}/{request_id}.json"
-    _object_store(s3_cfg).put_json(key, event, bucket=s3_cfg['s3_bucket'], region=s3_cfg['region'])
 
 
 def write_async_result(extension_name: str, request_id: str, run_response: Dict[str, Any]) -> None:
-    """
-    Write async result to S3 (results/<request_id>.json) in ECS-compatible format.
-    run_response: dict from SchdLoader.load_and_run (success, output, ...).
-    """
-    s3_cfg = get_ecs_config(extension_name) or get_async_s3_config(extension_name)
-    if not s3_cfg:
-        raise RuntimeError('No object store config for batch result')
+    """Write the async result in the shape the poll reads."""
     success = run_response.get('success', False)
     output = run_response.get('output', run_response)
     body = {'statusCode': 200 if success else 500, 'success': success, 'body': output}
     if not success and run_response.get('error'):
         body['error'] = run_response['error']
-    key = f"{s3_cfg.get('result_prefix', 'results')}/{request_id}.json"
-    _object_store(s3_cfg).put_json(key, body, bucket=s3_cfg['s3_bucket'], region=s3_cfg['region'])
+    stored = _peer().put_async(extension_name, "result", request_id, body)
+    if not stored.get("ok"):
+        raise RuntimeError('No object store config for batch result')
 
 
 def get_async_result(extension_name: str, request_id: str) -> Dict[str, Any]:
-    """
-    Read async result from S3 (results/<request_id>.json). Returns pending if not found.
-    Uses get_ecs_config or get_async_s3_config so local and dev Docker async results work.
-    """
-    s3_cfg = get_ecs_config(extension_name) or get_async_s3_config(extension_name)
-    if not s3_cfg:
-        return {'success': False, 'error': 'No S3 config for batch results', 'status': 'error'}
-    bucket = s3_cfg['s3_bucket']
-    region = s3_cfg['region']
-    result_prefix = s3_cfg.get('result_prefix', 'results')
-    result_key = f"{result_prefix}/{request_id}.json"
-    try:
-        body = _object_store(s3_cfg).get_json(result_key, bucket=bucket, region=region)
-        if body is None:
-            return {'success': True, 'status': 'pending'}
-        if body.get('statusCode') == 200 and body.get('success'):
-            return {'success': True, 'status': 'completed', 'output': body.get('body', body)}
-        return {
-            'success': False,
-            'status': 'completed',
-            'output': body.get('error') or body.get('body', {}),
-            'error': body.get('error', 'ECS handler failed'),
-        }
-    except Exception as e:
-        return {'success': False, 'error': str(e), 'status': 'error'}
+    """Read an async result. Returns pending when the object is not there yet."""
+    found = _peer().read_async(extension_name, "result", request_id)
+    if not found.get("ok"):
+        return {'success': False, 'error': 'No object store config for batch results', 'status': 'error'}
+    body = found.get("body")
+    if body is None:
+        return {'success': True, 'status': 'pending'}
+    if body.get('statusCode') == 200 and body.get('success'):
+        return {'success': True, 'status': 'completed', 'output': body.get('body', body)}
+    return {
+        'success': False,
+        'status': 'completed',
+        'output': body.get('error') or body.get('body', {}),
+        'error': body.get('error', 'Handler failed'),
+    }
 
 
 def get_async_status(extension_name: str, request_id: str) -> Dict[str, Any]:
-    """
-    Read async progress from S3 (status/<request_id>.json). Returns pending if not found.
-    Uses get_ecs_config or get_async_s3_config so local and dev Docker async status works.
-    """
-    s3_cfg = get_ecs_config(extension_name) or get_async_s3_config(extension_name)
-    if not s3_cfg:
-        return {'success': False, 'error': 'No S3 config for batch status', 'status': 'error', 'step': None}
-    bucket = s3_cfg['s3_bucket']
-    region = s3_cfg['region']
-    status_key = f"status/{request_id}.json"
-    try:
-        body = _object_store(s3_cfg).get_json(status_key, bucket=bucket, region=region)
-        if body is None:
-            return {'success': True, 'status': 'pending', 'step': None}
-        step = body.get('step')
-        return {'success': True, 'status': 'running', 'step': step, 'trace': body.get('trace')}
-    except Exception as e:
-        return {'success': False, 'error': str(e), 'status': 'error', 'step': None}
+    """Read async progress. Returns pending when the status object is not there yet."""
+    found = _peer().read_async(extension_name, "status", request_id)
+    if not found.get("ok"):
+        return {'success': False, 'error': 'No object store config for batch status', 'status': 'error', 'step': None}
+    body = found.get("body")
+    if body is None:
+        return {'success': True, 'status': 'pending', 'step': None}
+    return {'success': True, 'status': 'running', 'step': body.get('step'), 'trace': body.get('trace')}
 
 
 def run_peer_handler(
@@ -1098,7 +727,7 @@ def run_peer_handler(
     """Run one handler on the peer that owns this extension.
 
     A laptop listed in ``PEER_USE_DEV_DOCKER`` uses local Docker. Otherwise
-    the call is a synchronous invoke of that peer's Lambda. The peer runs
+    the call waits on the peer that owns this extension. The peer runs
     every handler in the extension; this function does not choose a second home.
     """
     if not peer_is_active(extension_name):
@@ -1113,9 +742,8 @@ def run_peer_handler(
         print(f'Response >> {response}')
         return response
 
-    # Remote sync waits on the peer Lambda. Event invokes are a separate path.
-    # /start is the hub's only ECS path (see handler_call_async_start).
-    print(f'Calling peer handler: {extension_name}/{handler_name} in remote lambda. Payload:{payload}')
+    # A synchronous call waits on the peer. A start call is a separate path.
+    print(f'Calling peer handler: {extension_name}/{handler_name} on the peer. Payload:{payload}')
     response = call_lambda_handler(extension_name, handler_name, payload)
     print(f'Response >> {response}')
     return response

@@ -52,6 +52,17 @@ def metric_index(period: str, dimensions, segment: int = 0) -> str:
     return key
 
 
+def prefix_limit(prefix: str) -> str:
+    """First string after every sort key that begins with prefix.
+
+    "2026" stops at "2027", so "2026-11-09#..." is included. A trailing
+    non-character such as U+FFFF sorts before "-" in Cosmos and drops those keys.
+    """
+    if not prefix:
+        raise ValueError("prefix is empty")
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
 def query_prefix(period: str, dimensions_prefix=None) -> str:
     if dimensions_prefix:
         encoded = "#".join(encode_dimension(value) for value in dimensions_prefix)

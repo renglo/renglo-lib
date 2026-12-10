@@ -26,6 +26,14 @@ FACADES = (
 )
 
 
+def _require_match(etag, match_condition):
+    """The Cosmos SDK accepts azure.core.MatchConditions, not the name string."""
+    if etag is None:
+        return
+    if getattr(match_condition, "name", None) != "IfNotModified":
+        raise TypeError(f"Invalid match condition: {match_condition}")
+
+
 class StatusError(Exception):
     def __init__(self, status):
         super().__init__(str(status))
@@ -79,8 +87,10 @@ class MemoryContainer:
         return dict(found)
 
     def upsert_item(self, body):
+        import json
+
         self.revision += 1
-        stored = dict(body)
+        stored = json.loads(json.dumps(body))
         stored["_etag"] = f'"{self.revision}"'
         stored["_rid"] = "rid"
         self.docs[(stored[self.partition_field], stored["id"])] = stored
@@ -93,6 +103,7 @@ class MemoryContainer:
         return self.upsert_item(body)
 
     def replace_item(self, item, body, etag=None, match_condition=None):
+        _require_match(etag, match_condition)
         key = (body[self.partition_field], item)
         current = self.docs.get(key)
         if current is None:
@@ -102,6 +113,7 @@ class MemoryContainer:
         return self.upsert_item(body)
 
     def delete_item(self, item, partition_key, etag=None, match_condition=None):
+        _require_match(etag, match_condition)
         key = (partition_key, item)
         current = self.docs.get(key)
         if current is None:
@@ -408,6 +420,12 @@ class AzureModelTests(unittest.TestCase):
         self.assertTrue(stored["appended"])
         self.assertIn("irn:metric:p:o:temp", stored["index"])
         self.assertEqual(stored["reading_count"], 1)
+        again = model.put("p", "o", "temp", 4.5, timestamp=1_700_000_001, resolution="day")
+        self.assertTrue(again["appended"])
+        self.assertEqual(again["reading_count"], 2)
+        self.assertEqual(len(again["readings"]), 2)
+        self.assertEqual(again["statistics"]["count"], 2)
+        self.assertEqual(again["statistics"]["sum"], 7.5)
 
 
 class AzureCliPathTests(unittest.TestCase):

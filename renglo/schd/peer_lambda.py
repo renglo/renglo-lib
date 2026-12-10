@@ -41,9 +41,9 @@ def _config_paths() -> list[Path]:
         paths.append(Path(override))
     paths.append(Path.cwd() / "handlers_config.json")
     try:
-        import lambda_router
+        import handlers_router
 
-        paths.append(Path(lambda_router.__file__).resolve().parent / "handlers_config.json")
+        paths.append(Path(handlers_router.__file__).resolve().parent / "handlers_config.json")
     except Exception:
         pass
     paths.append(Path(__file__).resolve().parent / "handlers_config.json")
@@ -84,9 +84,25 @@ def load_handler_config() -> Dict[str, str]:
     return _handler_modules_cache
 
 
-def get_handler(handler_name: str) -> Any:
-    if handler_name in _handler_cache:
-        return _handler_cache[handler_name]
+def _handler_class_name(handler_name: str) -> str:
+    return "".join(part.capitalize() for part in handler_name.split("_") if part)
+
+
+def get_handler(handler_name: str, extension: str = "") -> Any:
+    extension = str(extension or "").strip()
+    cache_key = f"{extension}/{handler_name}" if extension else handler_name
+    if cache_key in _handler_cache:
+        return _handler_cache[cache_key]
+    if extension and "/" not in handler_name:
+        module_name = f"{extension}.handlers.{handler_name}"
+        try:
+            module = importlib.import_module(module_name)
+            handler_instance = getattr(module, _handler_class_name(handler_name))()
+        except (ModuleNotFoundError, AttributeError):
+            handler_instance = None
+        if handler_instance is not None:
+            _handler_cache[cache_key] = handler_instance
+            return handler_instance
     handler_modules = load_handler_config()
     if handler_name not in handler_modules:
         available = ", ".join(sorted(handler_modules)) or "none"
@@ -94,9 +110,8 @@ def get_handler(handler_name: str) -> Any:
     module_path = handler_modules[handler_name]
     module_name, class_name = module_path.rsplit(".", 1)
     module = importlib.import_module(module_name)
-    handler_class = getattr(module, class_name)
-    handler_instance = handler_class()
-    _handler_cache[handler_name] = handler_instance
+    handler_instance = getattr(module, class_name)()
+    _handler_cache[cache_key] = handler_instance
     return handler_instance
 
 
@@ -169,7 +184,7 @@ def _run_handler(handler_name: str, payload: Dict[str, Any]) -> Any:
         base_handler_name, subhandler = handler_name.split("/", 1)
         if subhandler and "subhandler" not in payload:
             payload["subhandler"] = subhandler
-    handler = get_handler(base_handler_name)
+    handler = get_handler(base_handler_name, str(payload.get("tool") or ""))
     payload = _apply_invocation_context(handler, payload)
     # Peer calls skip SchdLoader. Honor the same _describe switch here so a
     # schema request does not execute run() with default inputs.

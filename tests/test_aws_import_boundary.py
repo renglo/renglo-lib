@@ -19,7 +19,7 @@ ALLOWLIST = {
     "schd/submodels/schd_model_aws.py",
     "llm/providers/bedrock_converse.py",
     "chat/submodels/connection_model_aws.py",
-    "schd/submodels/peer_model_aws.py",
+    "schd/peers/peer_aws.py",
     "rag/submodels/rag_model_aws.py",
 }
 

@@ -51,39 +51,38 @@ class MemoryTable:
         ConditionExpression,
         ExpressionAttributeNames,
         ExpressionAttributeValues,
+        **_kwargs,
     ):
-        del UpdateExpression, ConditionExpression, ExpressionAttributeNames
+        del UpdateExpression, ConditionExpression
         with self.lock:
             key = (Key["index"], Key["metric_index"])
             current = self.items.get(key)
             values = ExpressionAttributeValues
+            names = ExpressionAttributeNames or {}
+            version_field = names.get("#version", "version")
+            list_field = names.get("#list", "readings")
             expected = int(values[":expected_version"])
-            version = 0 if current is None else int(current.get("version") or 0)
+            version = 0 if current is None else int(current.get(version_field) or 0)
             if version != expected:
                 raise ConditionalCheckFailed()
-            readings = [] if current is None else list(current.get("readings") or [])
-            if len(readings) >= int(values[":cap"]):
+            readings = [] if current is None else list(current.get(list_field) or [])
+            if ":cap" in values and len(readings) >= int(values[":cap"]):
                 raise ConditionalCheckFailed()
-            idempotency_key = values.get(":idempotency_key")
-            if idempotency_key and idempotency_key in set((current or {}).get("idempotency_keys") or []):
+            idem_field = names.get("#idem", "idempotency_keys")
+            idempotency_key = values.get(":idem")
+            if idempotency_key and idempotency_key in set((current or {}).get(idem_field) or []):
                 raise ConditionalCheckFailed()
-            stored = {
-                "index": Key["index"],
-                "metric_index": Key["metric_index"],
-                "resolution": values[":resolution"],
-                "period": values[":period"],
-                "dimensions": list(values[":dimensions"]),
-                "segment": int(values[":segment"]),
-                "readings": readings + [list(values[":reading"][0])],
-                "statistics": copy.deepcopy(values[":statistics"]),
-                "reading_count": int(values[":reading_count"]),
-                "payload_bytes": int(values[":payload_bytes"]),
-                "version": int(values[":new_version"]),
-            }
-            if idempotency_key:
-                stored["idempotency_keys"] = set(values[":idempotency_keys"])
-            elif current and current.get("idempotency_keys"):
-                stored["idempotency_keys"] = set(current["idempotency_keys"])
+            stored = copy.deepcopy(current) if current else {}
+            stored["index"] = Key["index"]
+            stored["metric_index"] = Key["metric_index"]
+            stored[list_field] = readings + list(values.get(":new") or [])
+            stored[version_field] = int(values[":new_version"])
+            for token, field in names.items():
+                if token in ("#list", "#version"):
+                    continue
+                value_token = ":idems" if token == "#idem" else f":{token[1:]}"
+                if value_token in values:
+                    stored[field] = copy.deepcopy(values[value_token])
             self.items[key] = stored
 
     def query(
@@ -92,6 +91,7 @@ class MemoryTable:
         ExclusiveStartKey=None,
         ProjectionExpression=None,
         ExpressionAttributeNames=None,
+        **_kwargs,
     ):
         del ExclusiveStartKey
         expression = KeyConditionExpression.get_expression()
@@ -465,6 +465,92 @@ def test_segment_limit_and_idempotent_weighted_rollups():
     assert third["output"]["month"]["statistics"]["count"] == month["statistics"]["count"] + 1
 
 
+def test_range_without_dimensions_includes_every_branch():
+    _table, _model, controller = store()
+    day = clock(2026, 11, 9)
+    controller.put(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        1.5,
+        dimensions=["openai", "gpt", "completed", "lab"],
+        timestamp=day,
+    )
+    controller.put(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        2,
+        timestamp=day,
+    )
+    controller.put(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        9,
+        dimensions=["other"],
+        timestamp=clock(2026, 11, 10),
+    )
+    result = controller.query(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        start="2026-11-09",
+        end="2026-11-09",
+        resolution="day",
+    )
+    found = {
+        tuple(item["dimensions"])
+        for item in result["output"]["series"]
+    }
+    assert found == {("openai", "gpt", "completed", "lab"), ()}
+    exact = controller.query(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        start="2026-11-09",
+        end="2026-11-09",
+        resolution="day",
+        dimensions=[],
+    )
+    assert [item["dimensions"] for item in exact["output"]["series"]] == [[]]
+
+
+def test_year_span_includes_finer_documents():
+    _table, _model, controller = store()
+    controller.put(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        1.25,
+        dimensions=["openai", "gpt", "completed", "lab"],
+        timestamp=clock(2026, 11, 9),
+    )
+    ranged = controller.query(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        start="2026",
+        end="2026",
+    )
+    period = controller.query(
+        "portfolio_y",
+        "org_x",
+        "llm.cost_usd",
+        period="2026",
+    )
+
+    def identity(item):
+        return (item["period"], tuple(item["dimensions"]), item["resolution"])
+
+    assert [identity(item) for item in ranged["output"]["series"]] == [
+        identity(item) for item in period["output"]["series"]
+    ]
+    assert identity(ranged["output"]["series"][0]) == (
+        ("2026-11-09", ("openai", "gpt", "completed", "lab"), "day")
+    )
+
+
 def test_month_range_query_reads_rollup_documents():
     _table, _model, controller = store()
     controller.put(
@@ -672,3 +758,11 @@ def test_route_rejects_missing_org_and_returns_points_for_an_authenticated_calle
     assert payload["success"]
     assert payload["output"]["readings"][0][1] == 21.5
     assert make_index("portfolio_y", "org_x", "room_temperature") == payload["output"]["index"]
+
+    with app.test_request_context(
+        "/_timeseries/portfolio_y/org_x/room_temperature?start=2026-10-20&end=2026-10-20&resolution=day"
+    ):
+        ranged, status = routes.route_get.__wrapped__("portfolio_y", "org_x", "room_temperature")
+    assert status == 200
+    branches = ranged.get_json()["output"]["series"]
+    assert branches[0]["dimensions"] == ["zone37", "sensor34"]

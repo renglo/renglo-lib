@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import uuid
 from typing import Any
 
@@ -15,15 +14,12 @@ INGRESS_WORKER_FLAG = "renglo_ingress_worker"
 
 
 def try_invoke_async_ingress_worker(handler_route: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Queue ``handler_route`` on a new Lambda invocation (same function, Event)."""
-    function_name = (os.environ.get("AWS_LAMBDA_FUNCTION_NAME") or "").strip()
-    if not function_name:
-        return {"success": False, "error": "not running on Lambda"}
+    """Queue ``handler_route`` on a new invocation of this hub."""
+    from renglo.schd.peer_model import PeerModel
 
-    try:
-        from renglo.schd.peer_model import PeerModel
-    except ImportError:
-        return {"success": False, "error": "boto3 unavailable"}
+    peer = PeerModel()
+    if not peer.on_remote():
+        return {"success": False, "error": "not running on remote compute"}
 
     request_id = str(uuid.uuid4())
     event = {
@@ -32,29 +28,19 @@ def try_invoke_async_ingress_worker(handler_route: str, payload: dict[str, Any])
         "handler": handler_route,
         "payload": dict(payload or {}),
     }
-    region = (
-        os.environ.get("AWS_REGION")
-        or os.environ.get("AWS_DEFAULT_REGION")
-        or "us-east-1"
-    )
     try:
-        response = PeerModel().invoke(function_name, event, "Event", region)
+        response = peer.defer(event)
     except Exception as exc:
         _logger.exception("Async ingress self-invoke failed")
-        return {"success": False, "error": f"Lambda invoke failed: {exc}"}
-
-    status = int(response.get("StatusCode") or 0)
-    if status not in (200, 202):
-        return {
-            "success": False,
-            "error": f"Lambda invoke not accepted (status {status})",
-        }
+        return {"success": False, "error": f"Remote invoke failed: {exc}"}
+    if not response.get("success"):
+        return response
     return {
         "success": True,
         "action": "ingress_webhook_async",
         "request_id": request_id,
         "task_id": None,
-        "worker": "lambda_event",
+        "worker": "remote_event",
     }
 
 
