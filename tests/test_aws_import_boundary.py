@@ -19,6 +19,7 @@ ALLOWLIST = {
     "vector/submodels/vector_model_aws.py",
     "data/submodels/data_model_aws.py",
     "files/submodels/files_model_aws.py",
+    "secrets/submodels/secrets_model_aws.py",
     "schd/submodels/schd_model_aws.py",
     "state/submodels/state_model_aws.py",
     "search/submodels/search_model_aws.py",
