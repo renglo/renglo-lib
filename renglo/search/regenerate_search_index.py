@@ -25,6 +25,7 @@ from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
 
 from renglo.common import load_config
 from renglo.config_names import setting
+from renglo.data.collection_keys import document_location
 from renglo.data.data_model import DataModel
 from renglo.search.search_controller import SearchController
 from renglo.search.search_model import SearchModel
@@ -62,13 +63,20 @@ def _iter_documents(
     org_filter: Optional[str],
     ring_filter: Optional[str],
 ) -> Iterable[Tuple[str, str, str, str, Dict[str, Any]]]:
-    projection = ["portfolio_index", "doc_index", "_id", "attributes", "modified", "updated_at", "added", "blueprint"]
+    projection = [
+        "portfolio_index", "doc_index", "_id", "attributes", "modified", "updated_at",
+        "added", "blueprint", "portfolio", "org", "ring",
+    ]
     for item in data_model.scan_projected(projection):
-        portfolio = _parse_portfolio(item.get("portfolio_index"))
-        doc_bits = _parse_doc_index(item.get("doc_index"))
-        if not portfolio or not doc_bits:
-            continue
-        org, ring, idx = doc_bits
+        location = document_location(item)
+        if not location:
+            portfolio = _parse_portfolio(item.get("portfolio_index"))
+            doc_bits = _parse_doc_index(item.get("doc_index"))
+            if not portfolio or not doc_bits:
+                continue
+            org, ring, idx = doc_bits
+        else:
+            portfolio, org, ring, idx = location
         if portfolio_filter and portfolio != portfolio_filter:
             continue
         if org_filter and org != org_filter:

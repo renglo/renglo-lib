@@ -34,6 +34,10 @@ TEAM_GRANT_REL_TYPES = frozenset({
     "team/tool:org",
     "team/extension:role",
     "team/extension:org",
+    "team:policy",
+    "team/policy:org",
+    "team:grant",
+    "team/grant:org",
 })
 
 
@@ -156,6 +160,8 @@ class AuthTreeStore:
             if deleted:
                 return self.note_portfolio_and_teams(portfolio_id)
             return self.note("portfolio", portfolio_id)
+        if entity_type == "policy":
+            return self.note("portfolio", lookup.get("portfolio_id"))
         if entity_type in ("org", "tool", "extension"):
             portfolio_id = lookup.get("portfolio_id")
             if deleted:
@@ -356,6 +362,7 @@ class AuthTreeStore:
             "extensions": {},
             "tools_access": [],
             "extensions_access": [],
+            "policies": {},
         }
         if not portfolio_id:
             return document, None
@@ -401,7 +408,38 @@ class AuthTreeStore:
                 [],
                 hidden_org_ids=hidden,
             )
+        document["policies"] = self._team_policies(team_id, hidden)
+        grants = self._team_grants(team_id, hidden)
+        if grants:
+            document["grants"] = grants
         return document, None
+
+    def _team_policies(self, team_id, hidden_org_ids):
+        """The team's policy attachments: policy id to the orgs it is attached in.
+
+        Only ids go here. The statements live once in the portfolio tree, so a
+        policy edit never rewrites a team tree.
+        """
+        attached = {}
+        for policy_id in self.controller._rel_item_rels("irn:rel:team:policy:" + team_id + ":*"):
+            orgs = self.controller._rel_item_rels(
+                "irn:rel:team/policy:org:" + team_id + "/" + policy_id + ":*"
+            )
+            orgs = [org_id for org_id in orgs if org_id not in hidden_org_ids]
+            attached[policy_id] = {"orgs": list(dict.fromkeys(orgs))}
+        return attached
+
+    def _team_grants(self, team_id, hidden_org_ids):
+        """The namespaces granted to the team, each with its orgs."""
+        granted = {}
+        for namespace in self.controller._rel_item_rels("irn:rel:team:grant:" + team_id + ":*"):
+            orgs = self.controller._rel_item_rels(
+                "irn:rel:team/grant:org:" + team_id + "/" + namespace + ":*"
+            )
+            orgs = [org_id for org_id in orgs if org_id not in hidden_org_ids]
+            if orgs:
+                granted[namespace] = {"orgs": list(dict.fromkeys(orgs))}
+        return granted
 
     def build_portfolio(self, portfolio_id, previous=None, team_ops=None):
         team_ids = _apply_team_ops(
@@ -423,6 +461,7 @@ class AuthTreeStore:
                 "orgs": {},
                 "tools": {},
                 "extensions": {},
+                "policies": {},
                 "team_ids": team_ids,
             }, None
         source = entity.get("document") or {}
@@ -435,6 +474,9 @@ class AuthTreeStore:
         extensions, err = self._catalog(portfolio_id, "extension")
         if err:
             return None, err
+        policies, err = self._policy_catalog(portfolio_id)
+        if err:
+            return None, err
         return {
             "portfolio_id": portfolio_id,
             "name": source.get("name") or "",
@@ -442,8 +484,31 @@ class AuthTreeStore:
             "orgs": orgs,
             "tools": tools,
             "extensions": extensions,
+            "policies": policies,
+            "policy_mode": source.get("policy_mode") or "",
+            "access_model": source.get("access_model") or "",
             "team_ids": team_ids,
         }, None
+
+    def _policy_catalog(self, portfolio_id):
+        index = "irn:entity:portfolio/policy:" + portfolio_id + "/*"
+        listed = self.controller.AUM.list_entity(index)
+        if not listed or not listed.get("success"):
+            return None, _failure("Failed to read policies", 500)
+        catalog = {}
+        for entity in ((listed.get("document") or {}).get("items") or []):
+            if entity_is_deleted(entity) or not entity.get("_id"):
+                continue
+            catalog[entity["_id"]] = {
+                "policy_id": entity["_id"],
+                "name": entity.get("name") or "",
+                "description": entity.get("description") or "",
+                "version": entity.get("version") or 1,
+                "origin": entity.get("origin") or {},
+                "diverged": bool(entity.get("diverged")),
+                "statements": entity.get("statements") or [],
+            }
+        return catalog, None
 
     def _org_records(self, portfolio_id):
         index = "irn:entity:portfolio/org:" + portfolio_id + "/*"

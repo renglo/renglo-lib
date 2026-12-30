@@ -124,7 +124,7 @@ class GraphModel:
         return self._impl.list_outgoing_edges(portfolio, org, edge_type, from_node_id, limit=limit, exclusive_start_key=exclusive_start_key)
 
     def list_incoming_edges(self, portfolio: str, org: str, edge_type: str, to_node_id: str, *, limit: int=100, exclusive_start_key: Optional[Dict[str, Any]]=None) -> PageResult:
-        """Find all edges of one type pointing into a node using the reverse LSI.
+        """Find all edges of one type pointing into a node using the reverse index.
 
     Since backward_index uses wildcard source slots, query by destination node
     prefix and filter by exact edge_type.

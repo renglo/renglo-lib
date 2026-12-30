@@ -40,8 +40,19 @@ class DictionaryFormatTests(unittest.TestCase):
     def test_an_empty_draft_is_a_dictionary(self):
         document = dictionary_skeleton("infrastructure")
         self.assertIsNone(dictionary_errors(document))
-        self.assertEqual(document["id"], "infrastructure.x.y.z")
+        self.assertEqual(document["id"], "infrastructure.0.0.0+draft.0")
+        self.assertEqual(document["version"], "0.0.0+draft.0")
+        self.assertEqual(document["transformations"], [])
         self.assertEqual(document["terms"], {})
+
+    def test_transformations_are_a_list_of_steps(self):
+        steps = _food()
+        steps["transformations"] = [{"op": "set", "key": "description", "value": "x"}]
+        self.assertIsNone(dictionary_errors(steps))
+        for value in ("rename", [1], [{"key": "description"}]):
+            broken = _food()
+            broken["transformations"] = value
+            self.assertIn("transformations", dictionary_errors(broken))
 
     def test_relationship_terms_have_to_reverse_each_other(self):
         self.assertIsNone(dictionary_errors(_food()))

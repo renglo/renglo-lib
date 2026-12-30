@@ -125,7 +125,7 @@ class ChatModel:
 
         try:
             while True:
-                # Build the query parameters with KeyConditionExpression using LSI
+                # Build the query parameters with the table key
                 query_params = {
                     'TableName': self.table_name,
                     'KeyConditionExpression': Key('index').eq(index) & Key('entity_index').eq(entity_index),

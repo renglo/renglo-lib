@@ -43,14 +43,10 @@ def _as_names(value):
 
 
 def structural_indexes(blueprint):
-    indexes = (blueprint or {}).get("indexes") or {}
-    if not isinstance(indexes, dict):
-        return {"path": [], "time": [], "geo": []}
-    return {
-        "path": _as_names(indexes.get("path")),
-        "time": _as_names(indexes.get("time")),
-        "geo": _as_names(indexes.get("geo")),
-    }
+    """Slot mapping as ``(slot, field)`` pairs, in slot order."""
+    from renglo.data.collection_index import mapping_signature
+
+    return list(mapping_signature(blueprint))
 
 
 def _list_change(previous, nxt):
@@ -86,18 +82,7 @@ def classify_change(previous, merged):
     """Major removes or rewrites structure. Minor adds it. Patch does neither."""
     changes = [
         _list_change(structural_fields(previous), structural_fields(merged)),
-        _list_change(
-            structural_indexes(previous)["path"],
-            structural_indexes(merged)["path"],
-        ),
-        _list_change(
-            structural_indexes(previous)["time"],
-            structural_indexes(merged)["time"],
-        ),
-        _list_change(
-            structural_indexes(previous)["geo"],
-            structural_indexes(merged)["geo"],
-        ),
+        _list_change(structural_indexes(previous), structural_indexes(merged)),
         _set_change(_dictionary_refs(previous), _dictionary_refs(merged)),
     ]
     if "major" in changes:

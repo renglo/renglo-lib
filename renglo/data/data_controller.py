@@ -8,12 +8,24 @@ from decimal import Decimal
 from botocore.exceptions import ClientError
 
 from renglo.config_names import setting
-from renglo.data.data_model import DataModel
+from renglo.data.data_model import DataModel, ReindexedUpdate
+from renglo.data.collection_index import (
+    SLOT_ATTRS,
+    indexed_fields,
+    same_slot,
+    slot_for_field,
+    slot_attr,
+    slot_keys,
+    slot_mapping,
+)
+from renglo.data.collection_keys import document_location
 from renglo.files.files_model import FilesModel
 from renglo.blueprint.blueprint_controller import BlueprintController
 from renglo.auth.auth_controller import AuthController
 from renglo.auth.entity_status import entity_is_deleted
 from renglo.auth.authorize import authorize
+from renglo.auth.subjects import SubjectError, build_subject
+from renglo.blueprint import app_schemas
 from renglo.search.search_controller import SearchController
 from renglo.graph.graph_controller import GraphController
 from renglo.vector import VectorController, VectorIndexService
@@ -175,7 +187,108 @@ def convert_js_to_json_simple(js_string):
     return js_string
 
 
+def _collection_subject(owner, arguments):
+    source = arguments.get('query') if 'query' in arguments else arguments
+    if not isinstance(source, dict):
+        raise SubjectError('missing query')
+    portfolio, ring = source.get('portfolio'), source.get('ring')
+    if not isinstance(ring, str) or not ring:
+        raise SubjectError('missing collection')
+    build_subject('collection', ring)
+    return build_subject('collection', app_schemas.collection_namespace(owner.BPC, portfolio, ring), ring)
+
+
+def _collection_access(verb, **options):
+    """Legacy org access, or ``collection:<verb>`` under the policy access model."""
+    return authorize(governed=('collection:' + verb, _collection_subject), **options)
+
+
+def _row_in_scope(row, org, ring):
+    """False for a row that does not belong to this instance and schema."""
+    if row.get('org') not in (None, org) or row.get('ring') not in (None, ring):
+        return False
+    location = document_location(row)
+    if location:
+        return location[1] == org and location[2] == ring
+    return True
+
+
 class DataController:
+
+    def authorize_collection(self, portfolio, org, ring, verb):
+        """Ask for ``collection:<verb>`` before doing work around a document call."""
+        return self.AUC.authorize(
+            portfolio, org,
+            governed=('collection:' + verb, lambda: _collection_subject(
+                self, {'portfolio': portfolio, 'org': org, 'ring': ring})),
+        )
+
+    def _governed(self, portfolio):
+        auc = getattr(self, 'AUC', None)
+        if getattr(auc, 'supports_policy_access', False) is not True:
+            return False
+        return auc.is_policy_governed(portfolio)
+
+    def _slot_matches_version(self, handle, ring, current, row, slot, cache):
+        """Leave out a document whose stored version maps this slot differently."""
+        stored_version = row.get("blueprint_version")
+        current_version = (current or {}).get("version")
+        if not stored_version or stored_version == current_version:
+            return True
+        if stored_version not in cache:
+            loaded = self.BPC.get_blueprint(handle, ring, stored_version)
+            cache[stored_version] = loaded if isinstance(loaded, dict) else {}
+        return same_slot(cache[stored_version], current, slot)
+
+    def index_status(self, portfolio, ring):
+        """Indexed fields, versions with another mapping, and documents still on one."""
+        handle, blueprint = self._document_blueprint(portfolio, ring)
+        if not isinstance(blueprint, dict) or blueprint.get("success") is False:
+            return None
+        current_sig_slots = {item["slot"]: item["field"] for item in indexed_fields(blueprint)}
+        mapping, error = slot_mapping(blueprint)
+        stale_versions = []
+        listed = self.BPC.list_blueprint_versions(handle, ring) if hasattr(self.BPC, "list_blueprint_versions") else {}
+        versions = listed.get("items") if isinstance(listed, dict) else []
+        for version in versions or []:
+            if not isinstance(version, dict):
+                continue
+            other, other_error = slot_mapping(version)
+            if other_error or other != mapping:
+                stale_versions.append(version.get("version"))
+        stale_docs = 0
+        try:
+            for item in self.DAM.scan_projected(
+                ["portfolio_index", "doc_index", "_id", "org", "ring", "portfolio", "blueprint_version"]
+            ):
+                location = document_location(item)
+                if not location or location[0] != portfolio or location[2] != ring:
+                    continue
+                stored = item.get("blueprint_version")
+                if stored and stored != blueprint.get("version"):
+                    stale_docs += 1
+        except Exception:
+            stale_docs = None
+        return {
+            "indexed": indexed_fields(blueprint),
+            "staleVersions": [item for item in stale_versions if item],
+            "staleDocuments": stale_docs,
+            "mappingError": error,
+            "slots": current_sig_slots,
+        }
+
+    def _document_blueprint(self, portfolio, ring):
+        """``(handle, blueprint)`` for a write."""
+        if not self._governed(portfolio):
+            handle = app_schemas.LEGACY_HANDLE
+            return handle, self.BPC.get_blueprint(handle, ring, 'last')
+        found = app_schemas.app_schema(self.BPC, portfolio, ring)
+        if found is None:
+            return portfolio, {'success': False, 'message': 'Document not found'}
+        blueprint = dict(found)
+        blueprint['name'] = ring
+        blueprint['uri'] = blueprint.get('uri') or blueprint.get('irn') or f'irn:blueprint:{portfolio}:{ring}'
+        return portfolio, blueprint
 
     def _run_graph_operation(self, op_name, operation):
         if not self.graph_db_enabled:
@@ -362,6 +475,11 @@ class DataController:
         graph sync, and a graph failure must not skip the search index.
         Neither may change `result['success']`.
         """
+        if self._governed(portfolio):
+            skipped = {'success': True, 'skipped': True, 'reason': 'Not available under the policy access model'}
+            for name in ('search', 'graph', 'vector'):
+                result[name] = dict(skipped)
+            return result
         # DELETE receives the pre-delete attribute bag (get_a_b_c returns
         # attributes flattened, not nested under `attributes`). POST/PUT
         # receive the stored document.
@@ -447,7 +565,7 @@ class DataController:
             iterations += 1
             self.logger.debug("Iteration:" + str(iterations))
 
-            partial_response = self.get_a_b(portfolio, org, ring, limit, lastkey, sort)
+            partial_response = DataController.get_a_b.__wrapped__(self, portfolio, org, ring, limit, lastkey, sort)
             response.extend(partial_response['items'])
             lastkey = partial_response.get('last_id')
 
@@ -464,7 +582,7 @@ class DataController:
 
         return result, 201
 
-    @authorize(return_status=True)
+    @_collection_access('refresh', return_status=True)
     def refresh_s3_cache(self, portfolio, org, ring, sort=None):
         return self._refresh_s3_cache_impl(portfolio, org, ring, sort)
 
@@ -570,64 +688,19 @@ class DataController:
         return index_string
     
    
-    def generate_index_string(self,blueprint,org,item_values):
-        # Check if blueprint has an "indexes" key
-        indexes = blueprint.get('indexes')
-        if indexes is None:
-            return False  # No index string needs to be generated if "indexes" doesn't exist
+    def generate_index_string(self, blueprint, org, item_values, item=None, stored=None):
+        """Slot keys for one document. A missing value leaves that slot empty."""
+        return slot_keys(blueprint, item_values, item=item, stored=stored)
 
-        # A path index is the default. Geo is stored the same way when path is absent.
-        # A time-only index stores a seconds timestamp so chrono can read the ring.
-        path = indexes.get('path')
-        if not isinstance(path, list) or not path:
-            geo = indexes.get('geo')
-            if isinstance(geo, str) and geo.strip():
-                path = [geo.strip()]
-            elif isinstance(geo, list) and geo:
-                path = geo
-            else:
-                time_fields = indexes.get('time') or []
-                if isinstance(time_fields, list) and time_fields:
-                    timestamp = int(datetime.now().timestamp())
-                    return f"irn:h_index:{org}:{blueprint.get('name')}:{timestamp}"
-                return False
-
-        # Check if all fields in the path exist in the blueprint's fields
-        valid_fields = {field['name'] for field in blueprint.get('fields', [])}
-        for field_name in path:
-            if field_name not in valid_fields:
-                # Log an error and exit gracefully
-                print(f"Error: Field '{field_name}' does not exist in the blueprint.")
-                return False
-
-        # Start building the index string with the constant prefix
-        index_string = "irn:h_index:"   
-        index_string += f"{org}:"  
-        index_string += f"{blueprint.get('name')}:"
-
-        # Iterate through the path list and construct the index string
-        for field_name in path:
-
-            # Get the value of the field from item_values
-            if field_name not in item_values:
-                # Log an error and exit gracefully
-                print(f"Error: Field '{field_name}' not found in item_values.")
-                return False
-            
-            index_value = item_values[field_name]
-            # Source-ref fields store `{value: id}`; index the id so begins_with
-            # queries (AID / score upserts) match the plain uuid string.
-            if isinstance(index_value, dict):
-                extracted = self._extract_reference_value(index_value)
-                if extracted:
-                    index_value = extracted
-            index_string += str(index_value) + ":"
-
-        # Remove the trailing colon from the constructed index string
-        index_string = index_string.rstrip(":")
-
-        return index_string
-    
+    def _apply_slot_keys(self, item, keys):
+        for attr in SLOT_ATTRS:
+            value = (keys or {}).get(attr)
+            if value:
+                item[attr] = value
+            elif attr in item:
+                del item[attr]
+        if "path_index" in item:
+            del item["path_index"]
 
     def _is_multiple_cardinality(self, field):
         cardinality = str(field.get('cardinality', 'single')).strip().lower()
@@ -916,9 +989,7 @@ class DataController:
 
         '''
 
-        version = 'last'
-
-        blueprint = self.BPC.get_blueprint('irma',ring,version)
+        handle, blueprint = self._document_blueprint(portfolio, ring)
 
         if not isinstance(blueprint, dict) or blueprint.get('success') is False or 'fields' not in blueprint:
             missing = (
@@ -928,7 +999,7 @@ class DataController:
             )
             raise ValueError(
                 f"Blueprint for ring '{ring}' not found or invalid ({missing}). "
-                f"Expected irn:blueprint:irma:{ring} with a 'fields' array in {setting(self.config, 'BLUEPRINT_TABLE', 'blueprints table')}."
+                f"Expected irn:blueprint:{handle}:{ring} with a 'fields' array in {setting(self.config, 'BLUEPRINT_TABLE', 'blueprints table')}."
             )
 
         item_values = {}
@@ -953,9 +1024,9 @@ class DataController:
                 new_raw = payload.get(field['name'])
                 self.logger.debug('Using: '+str(field['name'])+':'+str(new_raw))        
             else:
-                self.logger.debug('Inserting default value for field '+str(field['name'])+': '+str(field['default']))
                 # Instead of skipping we put the field's default value
-                new_raw = field['default']
+                new_raw = field.get('default', '')
+                self.logger.debug('Inserting default value for field '+str(field['name'])+': '+str(new_raw))
                 
 
             item_values[field['name']] = self._parse_field_value(field, new_raw)
@@ -981,13 +1052,7 @@ class DataController:
         item['attributes'] = item_values  
         
         
-        index_string = self.generate_index_string(blueprint,org,item_values)    
-        if index_string:
-            item['path_index'] = index_string
-        elif 'path_index' in item:
-            del item['path_index']
-        
-
+        self._apply_slot_keys(item, self.generate_index_string(blueprint, org, item_values, item=item))
         return item
 
 
@@ -1027,9 +1092,7 @@ class DataController:
 
         #2. Pull the Blueprint listed in that document
   
-        version = 'last'
-
-        blueprint = self.BPC.get_blueprint('irma',ring,version)
+        handle, blueprint = self._document_blueprint(portfolio, ring)
         if not isinstance(blueprint, dict) or blueprint.get('success') is False or 'fields' not in blueprint:
             missing = (
                 blueprint.get('message', 'unknown')
@@ -1038,7 +1101,7 @@ class DataController:
             )
             raise ValueError(
                 f"Blueprint for ring '{ring}' not found or invalid ({missing}). "
-                f"Expected irn:blueprint:irma:{ring} with a 'fields' array."
+                f"Expected irn:blueprint:{handle}:{ring} with a 'fields' array."
             )
         fields = blueprint['fields']
 
@@ -1056,6 +1119,9 @@ class DataController:
         if not isinstance(attributes, dict):
             updated_item['attributes'] = {}
             attributes = updated_item['attributes']
+
+        before = self.sanitize(attributes)
+        changed = set()
 
         for field in fields:
             if not self._is_multiple_cardinality(field):
@@ -1094,6 +1160,7 @@ class DataController:
                         new_raw,
                         strict_numbers=True
                     )
+                    changed.add(field['name'])
                     putNeeded = True
                 except ValueError as parse_error:
                     return {'error': str(parse_error)}
@@ -1102,28 +1169,23 @@ class DataController:
             return {'error':'Attributes not recognized'}
         
         
-        # DEPRECATED (Update the index string.)
-        # YOU CAN'T UPDATE THE LSI
-        '''
-        index_string = self.generate_index_string(blueprint, updated_item['attributes'] )
-        self.logger.debug('(GIS) > Index string:'+str(index_string))
-        if index_string:
-            updated_item['path_index'] = index_string
-        elif 'path_index' in updated_item:
-            del updated_item['path_index']
-        '''
-
         #6. Return to save document to DB
         #updated_item['modified'] = datetime.now().isoformat()
         #print('CPI > OUTPUT:')
         #print(updated_item)
         
         updated_item = self.sanitize(updated_item)
+        updated_item['blueprint_version'] = blueprint.get('version') or updated_item.get('blueprint_version')
 
-        return updated_item
+        def build_index(values, stored):
+            return self.generate_index_string(blueprint, org, values, item=stored, stored=stored)
+
+        self._apply_slot_keys(updated_item, build_index(updated_item['attributes'], updated_item))
+        return ReindexedUpdate(updated_item, before, changed, build_index)
     
         
         
+    @_collection_access('query', scope_param='query')
     def get_a_b_query(self,query):
         if self.ring_is_deleted(query.get('portfolio'), query.get('org'), query.get('ring')):
             return self._deleted_collection()
@@ -1149,17 +1211,40 @@ class DataController:
             return {'success':False,'message':'No query'}
             
         operator = query['operator']
-        #portfolio_index = f'irn:data:{query["portfolio"]}'
-           
-        # SWITCH   
-        # The index begins with ...         
+        handle, blueprint = self._document_blueprint(query.get('portfolio'), query.get('ring'))
+        if not isinstance(blueprint, dict) or blueprint.get('success') is False:
+            return {'success': False, 'message': 'Schema was not found', 'status': 404}
+        mapping, error = slot_mapping(blueprint)
+        if error:
+            return {'success': False, 'message': error, 'status': 400}
+        field = query.get('index')
+        indexed = indexed_fields(blueprint)
+        if not field and len(indexed) == 1:
+            field = indexed[0]['field']
+        if not field and mapping.get('a') == '':
+            slot = 'a'
+        else:
+            slot = slot_for_field(blueprint, field) if field else None
+        if not slot:
+            names = ', '.join(item['field'] for item in indexed) or 'none'
+            return {
+                'success': False,
+                'message': f'Field is not indexed. Indexed fields: {names}',
+                'status': 400,
+            }
+        query = dict(query)
+        query['slot'] = slot
+        query['index'] = field
+
+        # SWITCH
+        # The index begins with ...
         if operator=='begins_with':
-            
+
             response = self.DAM.get_a_b_beginswith(query)
-            
+
         # The index is a timestamp, return results in chronological order
         if operator=='chrono':
-            
+
             response = self.DAM.get_a_b_beginswith(query)
         
         # The index is numeric, return anything greater than ...
@@ -1190,16 +1275,16 @@ class DataController:
             status = 400
             return result
 
+        versions = {}
         i=0
         for row in response['items']:
+            if not _row_in_scope(row, query.get('org'), query.get('ring')):
+                continue
+            if not self._slot_matches_version(handle, query.get('ring'), blueprint, row, slot, versions):
+                continue
 
             i += 1
-               
-            if query['lastkey'] and i==1:
-                #If lastkey was sent, ignore first item 
-                #as it was the last item in the last page
-                continue
-            
+
             item = {}
             if isinstance(row.get("attributes"), dict):
                 item = dict(row["attributes"])
@@ -1221,24 +1306,23 @@ class DataController:
                         "ring",
                         "blueprint_version",
                         "path_index",
+                        *SLOT_ATTRS,
                     }
                 }
             item["_id"] = row.get("_id") or item.get("_id")
+            item["blueprint_version"] = row.get("blueprint_version") or ""
 
             if 'modified' in row:
                 item['_modified'] = row['modified']
             else:
                 item['_modified'] = ''
-                
-            if 'path_index' in row:
-                item['_index'] = row['path_index']
-            else:
-                item['_index'] = ''
+
+            item['_index'] = row.get(slot_attr(slot), '') if slot else ''
 
             if item:
                 items.append(item)
-                
-        
+
+
         last_id = response['lastkey']
                        
         
@@ -1252,7 +1336,7 @@ class DataController:
         
         
 
-    @authorize()
+    @_collection_access('query')
     def get_a_b(self,portfolio,org,ring,limit=1000,lastkey=None,sort=None):
         '''
         Get page of items
@@ -1295,12 +1379,7 @@ class DataController:
         for row in response['items']:
 
             i += 1
-               
-            if lastkey and i==1:
-                #If lastkey was sent, ignore first item 
-                #as it was the last item in the last page
-                continue
-            
+
             item = {}
             if isinstance(row.get("attributes"), dict):
                 item = dict(row["attributes"])
@@ -1322,19 +1401,18 @@ class DataController:
                         "ring",
                         "blueprint_version",
                         "path_index",
+                        *SLOT_ATTRS,
                     }
                 }
             item["_id"] = row.get("_id") or item.get("_id")
+            item["blueprint_version"] = row.get("blueprint_version") or ""
 
             if 'modified' in row:
                 item['_modified'] = row['modified']
             else:
                 item['_modified'] = ''
-                
-            if 'path_index' in row:
-                item['_index'] = row['path_index']
-            else:
-                item['_index'] = ''
+
+            item['_index'] = next((row[attr] for attr in SLOT_ATTRS if row.get(attr)), '')
 
             if item:
                 items.append(item)
@@ -1393,7 +1471,7 @@ class DataController:
     
 
 
-    @authorize(return_status=True)
+    @_collection_access('post', return_status=True)
     def post_a_b(self,portfolio,org,ring,payload,document_id=None):
         '''
         Creates new item
@@ -1445,7 +1523,7 @@ class DataController:
 
 
     
-    @authorize()
+    @_collection_access('get')
     def get_a_b_c(self,portfolio,org,ring,idx):
         '''
         Gets an existing item
@@ -1473,16 +1551,14 @@ class DataController:
         else:
             result = response['attributes']
             result['_id'] = response['_id']
+            result['blueprint_version'] = response.get('blueprint_version') or ''
             
             if 'modified' in response:
                 result['_modified'] = response['modified']
             else:
                 result['_modified'] = ''
                 
-            if 'path_index' in response:
-                result['_index'] = response['path_index']
-            else:
-                result['_index'] = ''
+            result['_index'] = next((response[attr] for attr in SLOT_ATTRS if response.get(attr)), '')
             
             
             if 'modified' in response:
@@ -1498,7 +1574,7 @@ class DataController:
     
 
 
-    @authorize(return_status=True)
+    @_collection_access('put', return_status=True)
     def put_a_b_c(self,portfolio,org,ring,idx,payload):
         '''
         Partial updates to an existing document. 
@@ -1509,7 +1585,16 @@ class DataController:
         result = {}
 
         #self.logger.debug('Icoming put object:'+str(payload))
-        item = self.construct_put_item(portfolio,org,ring,idx,payload)
+        if self._governed(portfolio):
+            stored = self.DAM.get_a_b_c(portfolio, org, ring, idx)
+            if 'error' in stored:
+                return {'success': False, 'message': 'Item could not be retrieved', 'error': stored['error']}, 404
+            try:
+                item = self.construct_put_item(portfolio,org,ring,idx,payload)
+            except ValueError as exc:
+                item = {'error': str(exc)}
+        else:
+            item = self.construct_put_item(portfolio,org,ring,idx,payload)
 
         if 'error' in item:
             self.logger.debug(str(item))
@@ -1544,7 +1629,7 @@ class DataController:
 
             return result, status
 
-    @authorize(return_status=True)
+    @_collection_access('delete', return_status=True)
     def delete_a_b_c(self, portfolio, org, ring, idx):
         '''
         Delete an existing document.
@@ -1553,7 +1638,7 @@ class DataController:
             return self._deleted_collection(), 409
         self.logger.debug('Item to delete:'+str(idx))
 
-        doc_before_delete = self.get_a_b_c(portfolio, org, ring, idx)
+        doc_before_delete = DataController.get_a_b_c.__wrapped__(self, portfolio, org, ring, idx)
         graph_attrs = {}
         if isinstance(doc_before_delete, dict) and doc_before_delete.get('success') is not False:
             graph_attrs = doc_before_delete

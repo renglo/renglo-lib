@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:renglo:contracts:schema",
   "title": "Renglo schema",
-  "description": "A Renglo schema, also called a blueprint. It describes the fields of documents stored in the collection of the same name. Property names are a closed set. The server also rejects a repeated field name, an index entry that does not name a field, and an index entry that names a source field.",
+  "description": "A Renglo schema, also called a blueprint. It describes the fields of documents stored in the collection of the same name. Property names are a closed set. The server also rejects a repeated field name, two fields on the same index slot, and an index on a field that cannot be stored as one string.",
   "type": "object",
   "additionalProperties": false,
   "required": ["name", "label", "fields"],
@@ -27,7 +27,7 @@
       "items": { "$ref": "#/$defs/field" }
     },
     "indexes": {
-      "description": "Optional path, time, and geo indexes. Each entry names a field on this schema, once. A source field cannot be indexed.",
+      "description": "Legacy path, time, and geo indexes. Read as a slot assignment when no field declares index. A path or geo index with one field becomes that field's index in slot a.",
       "$ref": "#/$defs/indexes"
     },
     "dictionaries": {
@@ -44,12 +44,21 @@
     "is_legacy": { "type": "boolean" },
     "license": { "type": "string" },
     "version": {
-      "description": "x.y.z while the schema is a draft. A semantic version after publish.",
+      "description": "{base}+draft.N while the schema is a draft, such as 0.0.0+draft.1. A semantic version after publish.",
       "type": "string"
     },
     "status": {
       "description": "draft, final, or deprecated.",
       "enum": ["draft", "final", "deprecated"]
+    },
+    "transformations": {
+      "description": "Steps from the previous published version to this one, in order. Each step is an object with an op. A draft accumulates them, and publish keeps them on the new version. The first published version has none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["op"],
+        "properties": { "op": { "type": "string" } }
+      }
     },
     "origin": {
       "description": "URI of the schema this copy was cloned from. Empty when the schema was created here.",
@@ -58,6 +67,11 @@
     "blueprint_origin": { "type": "string" },
     "uri": { "type": "string" },
     "handle": { "type": "string" },
+    "extension": {
+      "description": "The extension this schema comes from. The platform sets it when the extension installs the schema. Authorization reads it. The handle field is legacy and is not used.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
     "irn": { "type": "string" },
     "_id": { "type": "string" },
     "added": { "type": "string" },
@@ -134,6 +148,10 @@
           "minProperties": 1,
           "propertyNames": { "minLength": 1 },
           "additionalProperties": { "type": "string" }
+        },
+        "index": {
+          "description": "Index slot for this field: a, b, c, d, or e. At most one field uses each slot. Only a single text, number, date, or reference can be indexed.",
+          "enum": ["a", "b", "c", "d", "e"]
         }
       },
       "allOf": [

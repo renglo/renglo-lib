@@ -121,7 +121,7 @@ class SessionModel:
 
         try:
             while True:
-                # Build the query parameters with KeyConditionExpression using LSI
+                # Build the query parameters with the table key
                 query_params = {
                     'KeyConditionExpression': Key('index').eq(index) & Key('entity_index').eq(entity_index),
                     'Limit': limit,

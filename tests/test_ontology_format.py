@@ -55,6 +55,13 @@ def _food(**overrides):
 class OntologyFormatTests(unittest.TestCase):
     def test_an_empty_draft_is_an_ontology(self):
         self.assertIsNone(ontology_errors(ontology_skeleton("food.groups")))
+        self.assertEqual(ontology_skeleton("food.groups")["version"], "0.0.0+draft.0")
+        self.assertEqual(ontology_skeleton("food.groups")["transformations"], [])
+
+    def test_transformations_are_a_list_of_steps(self):
+        self.assertIsNone(ontology_errors(_food(transformations=[{"op": "set", "key": "description", "value": "x"}])))
+        for value in ("rename", [1], [{"key": "description"}]):
+            self.assertIn("transformations", ontology_errors(_food(transformations=value)))
 
     def test_domains_can_cut_across_the_type_tree(self):
         self.assertIsNone(ontology_errors(_food()))

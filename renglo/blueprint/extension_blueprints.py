@@ -30,11 +30,13 @@ from renglo.logger import get_logger
 
 _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _INSTALLED_INDEX: dict[tuple[str, str], dict] | None = None
+_OWNER_INDEX: dict[str, set[str]] | None = None
 
 
 def clear_installed_blueprint_cache() -> None:
-    global _INSTALLED_INDEX
+    global _INSTALLED_INDEX, _OWNER_INDEX
     _INSTALLED_INDEX = None
+    _OWNER_INDEX = None
 
 
 def _iter_installed_package_files() -> Iterable[str]:
@@ -69,11 +71,44 @@ def collect_blueprint_documents(dirs: Iterable[Path]) -> dict[tuple[str, str], d
     """Map (handle, name) → blueprint document for the current-tag JSON files."""
     index: dict[tuple[str, str], dict] = {}
     for blueprints_dir in dirs:
+        extension = extension_of_blueprints_dir(blueprints_dir)
         for path, document in load_blueprint_files(blueprints_dir):
             handle = _blueprint_handle(document)
             name = _blueprint_name(document, path)
+            document.setdefault("extension", extension)
             index[(handle, name)] = document
     return index
+
+
+def installed_blueprint_owners() -> dict[str, set[str]]:
+    """Blueprint name to every extension that ships it.
+
+    The installed index is keyed by the legacy handle and the name, so two
+    extensions that ship the same name overwrite each other there. Ownership
+    must not lose that, so it is read from every folder on its own.
+    """
+    global _OWNER_INDEX
+    if _OWNER_INDEX is None:
+        owners: dict[str, set[str]] = {}
+        for blueprints_dir in _iter_blueprint_dirs():
+            extension = extension_of_blueprints_dir(blueprints_dir)
+            for path, document in load_blueprint_files(blueprints_dir):
+                name = _blueprint_name(document, path)
+                owner = str(document.get("extension") or "").strip() or extension
+                owners.setdefault(name, set()).add(owner)
+        _OWNER_INDEX = owners
+    return _OWNER_INDEX
+
+
+def blueprint_extensions(name: str) -> set[str]:
+    """Every extension that ships a blueprint called ``name``."""
+    return set(installed_blueprint_owners().get(str(name).strip(), set()))
+
+
+def blueprint_extension(name: str) -> str | None:
+    """The one extension that ships ``name``, or None when it is unknown or ambiguous."""
+    found = blueprint_extensions(name)
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def installed_blueprint_index() -> dict[tuple[str, str], dict]:
@@ -211,10 +246,33 @@ def _dynamo_numbers(value: Any) -> Any:
     return value
 
 
-def _prepare_blueprint(document: dict, path: Path) -> dict:
+def extension_of_blueprints_dir(blueprints_dir: Path) -> str:
+    """The extension a blueprints folder belongs to.
+
+    A checkout keeps it in ``extensions/{extension}/blueprints`` and a wheel
+    carries it as ``{extension}/blueprints`` inside the package, so the folder
+    that holds ``blueprints`` is named after the extension in both.
+    """
+    return Path(blueprints_dir).resolve().parent.name
+
+
+def _prepare_blueprint(document: dict, path: Path, extension: str = "") -> dict:
+    """Build the item to store.
+
+    ``extension`` is where the blueprint comes from. It is stored in the
+    ``extension`` field, which is what authorization reads. The ``handle`` field
+    is legacy and says nothing about ownership.
+    """
     item = _dynamo_numbers(document)
     handle = _blueprint_handle(item)
     name = _blueprint_name(item, path)
+    declared = str(item.get("extension") or "").strip()
+    if extension:
+        if declared and declared != extension:
+            raise ValueError(
+                f"declares extension '{declared}' but ships in extension '{extension}'"
+            )
+        item["extension"] = extension
     item.setdefault("handle", handle)
     item.setdefault("name", name)
     item.setdefault("irn", f"irn:blueprint:{handle}:{name}")
@@ -431,6 +489,7 @@ def _install_from_dir(
     failed: list[str] = []
     prefix = f"{label}/" if label else ""
 
+    extension = extension_of_blueprints_dir(blueprints_dir)
     files = load_blueprint_files(blueprints_dir)
     if not files:
         failed.append(f"{prefix}no blueprint JSON files in {blueprints_dir}")
@@ -447,7 +506,7 @@ def _install_from_dir(
             if _blueprint_exists(bpc, document, path):
                 already_present.append(tagged)
                 continue
-            item = _prepare_blueprint(document, path)
+            item = _prepare_blueprint(document, path, extension)
             response = bpc.BPM.put_blueprint(item)
             if response.get("success"):
                 installed.append(f"{item['irn']}@{item.get('version')}")
@@ -565,6 +624,9 @@ def ensure_extension_blueprints(config, *, module_file: str) -> dict:
             }
         )
 
+    policy_lines, policy_errors = _check_policies(module_file)
+    failed.extend(f"policies_config.json: {line}" for line in policy_errors)
+
     success = not failed
     return {
         "success": success,
@@ -576,5 +638,29 @@ def ensure_extension_blueprints(config, *, module_file: str) -> dict:
             "already_present": already_present,
             "failed": failed,
             "dependencies": dependency_results,
+            "policies": policy_lines,
         },
     }
+
+
+def _check_policies(module_file: str) -> tuple[list[str], list[str]]:
+    """Check the extension's policies_config.json.
+
+    Returns every problem as a line and, separately, the lines that are
+    errors. Errors block the install. A check that could not run is a warning
+    only: a bug in the checker must not stop an extension from installing.
+    """
+    logger = get_logger()
+    try:
+        from renglo.auth.extension_policies import check_module
+        from renglo.auth.policy_document import errors_in
+
+        problems = check_module(module_file)
+    except Exception as exc:
+        logger.warning("Could not check extension policies: %s", exc)
+        return [f"[warning] policies check did not run: {exc}"], []
+    lines = [str(problem) for problem in problems]
+    errors = [str(problem) for problem in errors_in(problems)]
+    for line in lines:
+        logger.warning("Extension policies: %s", line)
+    return lines, errors

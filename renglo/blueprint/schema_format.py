@@ -8,9 +8,11 @@ corrupt definition.
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 
 
 _NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_EXTENSION = re.compile(r"^[a-z][a-z0-9_]*$")
 
 _TOP_LEVEL = {
     "name",
@@ -27,8 +29,10 @@ _TOP_LEVEL = {
     "origin",
     "blueprint_origin",
     "uri",
+    "transformations",
     "is_legacy",
     "handle",
+    "extension",
     "irn",
     "_id",
     "added",
@@ -51,6 +55,7 @@ _FIELD = {
     "source",
     "search",
     "options",
+    "index",
 }
 
 _TYPES = ("string", "number", "boolean", "object", "json", "file")
@@ -69,6 +74,8 @@ _LAYERS = {"0", "1", "2"}
 _STATUS = {"draft", "final", "deprecated"}
 _SOURCE_KEYS = {"target", "target_key", "preview", "label", "projection"}
 _INDEX_KEYS = ("path", "time", "geo")
+_SLOTS = ("a", "b", "c", "d", "e")
+_INDEXABLE = {"string", "number"}
 _STRING_KEYS = {
     "description",
     "license",
@@ -77,6 +84,7 @@ _STRING_KEYS = {
     "blueprint_origin",
     "uri",
     "handle",
+    "extension",
     "irn",
     "_id",
     "added",
@@ -112,8 +120,13 @@ def _document(document, errors):
     for key in _STRING_KEYS:
         if key in document and not isinstance(document[key], str):
             errors.append(f"{key} must be a string")
+    extension = document.get("extension")
+    if isinstance(extension, str) and extension and not _EXTENSION.match(extension):
+        errors.append("extension must be lowercase letters, digits, or underscores, starting with a letter")
     if "status" in document and document["status"] not in _STATUS:
         errors.append('status must be "draft", "final", or "deprecated"')
+    if "transformations" in document and not isinstance(document["transformations"], list):
+        errors.append("transformations must be a list")
     _dictionaries(document.get("dictionaries"), errors)
     for key in ("public", "singleton", "is_legacy"):
         if key in document and not isinstance(document[key], bool):
@@ -127,6 +140,7 @@ def _document(document, errors):
         names.append(_field(index, field, errors))
     _duplicate_names(names, errors)
     _indexes(document.get("indexes"), names, fields, errors)
+    _field_indexes(fields, errors)
 
 
 def _field(index, field, errors):
@@ -200,7 +214,12 @@ def _default_item(field_type, value, blank_number=False):
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A JSON number. DynamoDB returns those as Decimal."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, Decimal) and value.is_finite()
 
 
 def _optional_field(where, field, errors):
@@ -216,6 +235,7 @@ def _optional_field(where, field, errors):
         errors.append(f"{where}.search must be 1, 2, or 3")
     _source(where, field.get("source"), errors)
     _options(where, field, errors)
+    _field_index(where, field, errors)
 
 
 def _order(value):
@@ -275,6 +295,33 @@ def _options(where, field, errors):
 
 def _string_list(value):
     return isinstance(value, list) and bool(value) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def _field_index(where, field, errors):
+    if "index" not in field or field.get("index") in (None, ""):
+        return
+    slot = field.get("index")
+    if slot not in _SLOTS:
+        errors.append(f'{where}.index must be one of a, b, c, d, or e')
+        return
+    if field.get("cardinality") == "multiple":
+        errors.append(f"{where}.index needs a single value")
+    if field.get("type") not in _INDEXABLE and not isinstance(field.get("source"), dict):
+        errors.append(f"{where}.index needs a text, number, date, or reference field")
+
+
+def _field_indexes(fields, errors):
+    seen = {}
+    for index, field in enumerate(fields):
+        if not isinstance(field, dict):
+            continue
+        slot = field.get("index")
+        if slot not in _SLOTS:
+            continue
+        if slot in seen:
+            errors.append(f'fields[{index}].index "{slot}" is already used by "{seen[slot]}"')
+        else:
+            seen[slot] = field.get("name") or ""
 
 
 def _indexes(indexes, names, fields, errors):

@@ -85,11 +85,20 @@
       "items": { "$ref": "#/$defs/edgeTaxonomy" }
     },
     "version": {
-      "description": "x.y.z while the ontology is a draft. A semantic version after publish.",
+      "description": "{base}+draft.N while the ontology is a draft, such as 0.0.0+draft.1. A semantic version after publish.",
       "type": "string"
     },
     "status": {
       "enum": ["draft", "final", "deprecated"]
+    },
+    "transformations": {
+      "description": "Steps from the previous published version to this one, in order. Each step is an object with an op. A draft accumulates them, and publish keeps them on the new version. The first published version has none.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["op"],
+        "properties": { "op": { "type": "string" } }
+      }
     },
     "origin": {
       "description": "URI of the ontology this copy was cloned from. Empty when the ontology was created here.",

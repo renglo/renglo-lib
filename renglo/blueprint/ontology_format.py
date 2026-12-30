@@ -31,6 +31,7 @@ _TOP_LEVEL = {
     "version",
     "status",
     "origin",
+    "transformations",
     "handle",
     "irn",
     "_id",
@@ -56,6 +57,7 @@ _ALIGNMENT = {"label", "canonical_label", "notes"}
 _RULE = {"source_type", "relationship", "target_type"}
 _TAXONOMY = {"id", "description", "default_weight"}
 _ENVELOPE = {"version", "status", "origin", "handle", "irn", "_id", "added", "modified"}
+_FIRST_VERSION = "0.0.0+draft.0"
 
 
 def ontology_skeleton(name):
@@ -75,9 +77,10 @@ def ontology_skeleton(name):
         "canonical_alignment": [],
         "rules": [],
         "edge_taxonomies": [],
-        "version": "x.y.z",
+        "version": _FIRST_VERSION,
         "status": "draft",
         "origin": "",
+        "transformations": [],
     }
 
 
@@ -113,6 +116,7 @@ def _document(document, errors):
     if "status" in document and document["status"] not in _STATUS:
         errors.append('status must be "draft", "final", or "deprecated"')
     _string_list("dictionaries", document.get("dictionaries"), errors, required=True)
+    _transformations(document.get("transformations"), errors)
     policy = _policy(document.get("classification_policy"), errors)
     classes = _classes(document.get("relationship_classes"), errors)
     nodes = _nodes(document.get("node_types"), errors)
@@ -125,6 +129,17 @@ def _document(document, errors):
         return
     if relationships is None or taxonomies is None:
         return
+
+
+def _transformations(steps, errors):
+    if steps is None:
+        return
+    if not isinstance(steps, list):
+        errors.append("transformations must be a list of steps")
+        return
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or not isinstance(step.get("op"), str):
+            errors.append(f"transformations[{index}] must be an object with an op")
 
 
 def _policy(policy, errors):
