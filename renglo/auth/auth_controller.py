@@ -7,6 +7,8 @@ import uuid
 from decimal import Decimal
 from renglo.auth.auth_model import AuthModel
 from renglo.auth.auth_trees import AuthTreeStore, coalesced_trees
+from renglo.auth.policy_service import POLICY_REL_TYPES, PolicyServiceMixin
+from renglo.auth import policies as policy_lib
 from renglo.auth.federated_identity import (
     USER_IDENTITY_INDEX,
     identities_from_claims,
@@ -30,7 +32,7 @@ from validate_email import validate_email
 from renglo.runtime import get_current_jwt_claims
 
 
-class AuthController:
+class AuthController(PolicyServiceMixin):
     # Sentinel org id for portfolio-scoped data rings (config, schd_tools, etc.).
     # Not a real org entity — must never be treated as "any org".
     PORTFOLIO_SCOPE_ORG = "_all"
@@ -332,6 +334,10 @@ class AuthController:
         action="access",
         tool_id=None,
         user_id=None,
+        extension_id=None,
+        subject=None,
+        checks=None,
+        governed=None,
     ):
         """
         Authorize the current (or given) user from the user tree and the team
@@ -346,8 +352,24 @@ class AuthController:
         resource='tool': also requires a team grant of tool_id in that org
         (team/tool:org). Returns roles for the tool in that org when tool_id is set.
 
-        action is reserved for future role→action checks inside extensions.
+        extension_id is the new name of tool_id. Pass either. tool_id wins when
+        both are given.
+
+        Policies. Once the checks above pass, ``subject`` (one subject or a list,
+        each a ``Subject`` or text such as ``handler:schd/run_job``) and
+        ``checks`` (a list of ``(action, subject)``) are put to the policy
+        engine, per the portfolio's mode: off runs nothing, shadow logs what
+        the engine would deny, enforce returns 403. ``action`` is the action
+        asked of every ``subject``, for example ``handler:run``. With no
+        subject and no checks, behavior is unchanged.
+
+        Under the policy access model none of the legacy checks run. The
+        engine decides alone, and a call that declares no subject is denied.
+        ``governed`` is ``(action, subject_or_callable)`` and is read only
+        there.
         """
+        if not tool_id and extension_id:
+            tool_id = extension_id
         resolved_user_id = user_id if user_id is not None else self.get_current_user()
         if not resolved_user_id:
             return {
@@ -392,6 +414,13 @@ class AuthController:
                 "user_id": resolved_user_id,
                 "roles": [],
             }
+
+        if policy_lib.is_policy_governed(portfolio_node):
+            return self.authorize_by_policy(
+                scope, resolved_user_id, portfolio, org,
+                resource=resource, action=action, tool_id=tool_id,
+                subject=subject, checks=checks, governed=governed,
+            )
 
         org_key = str(org or "").strip()
         if not org_key:
@@ -490,8 +519,11 @@ class AuthController:
                     {"teams": teams}, org_key, resolved_tool_id
                 )
 
-        # action reserved for future extension-level checks
-        _ = action
+        entries = self.policy_entries(action, subject, checks)
+        if entries:
+            refused = self.policy_gate(scope, resolved_user_id, portfolio, org_key, entries)
+            if refused:
+                return refused
 
         return {
             "success": True,
@@ -2120,6 +2152,10 @@ class AuthController:
             'preferences': sanitize_entity_preferences(kwargs.get('preferences')),
         }
 
+        if type == 'portfolio' and kwargs.get('_governed') is True:
+            data[policy_lib.ACCESS_MODEL_FIELD] = policy_lib.ACCESS_POLICY
+            data['policy_mode'] = policy_lib.MODE_ENFORCE
+
         if type in self.INSTALLABLE_TYPES:
             data['roles'] = self._normalize_roles_list(kwargs.get('roles'))
 
@@ -2257,7 +2293,7 @@ class AuthController:
         #Replace values of existing attributes with the ones in the payload.
         # status is only changed by the portfolio and org soft-delete funnels.
         for key, val in kwargs['payload'].items():
-            if key == 'status':
+            if key == 'status' or key in policy_lib.PROTECTED_ENTITY_FIELDS:
                 continue
             if key == 'tags':
                 entity_doc[key] = sanitize_entity_tags(val)
@@ -2900,6 +2936,9 @@ class AuthController:
             )
             rel = data['org_id']
 
+        elif reltype in POLICY_REL_TYPES:
+            index, rel = self._policy_rel(reltype, data)
+
         elif reltype == 'team:org': #One to Many
             index = 'irn:rel:team:org:' + data['team_id'] + ':*'
             rel = data['org_id']
@@ -3035,6 +3074,9 @@ class AuthController:
             )
             rel = data['org_id']
 
+        elif reltype in POLICY_REL_TYPES:
+            index, rel = self._policy_rel(reltype, data)
+
         elif reltype == 'team:org': #One to Many
             index = 'irn:rel:team:org:' + data['team_id'] + ':*'
             rel = data['org_id']
@@ -3159,6 +3201,9 @@ class AuthController:
             )
             rel = data['org_id']
 
+        elif reltype in POLICY_REL_TYPES:
+            index, rel = self._policy_rel(reltype, data)
+
         elif reltype == 'team:org': #One to Many
             index = 'irn:rel:team:org:' + data['team_id'] + ':*'
             rel = data['org_id']
@@ -3258,6 +3303,9 @@ class AuthController:
                 + self._installable_id(data)
                 + ':*'
             )
+
+        elif reltype in POLICY_REL_TYPES:
+            index, _ = self._policy_rel(reltype, data)
 
         elif reltype == 'team:org': #One to Many
             index = 'irn:rel:team:org:' + data['team_id'] + ':*'
@@ -3574,6 +3622,36 @@ class AuthController:
 
 
 
+    def _open_portfolio(self, **kwargs):
+        """Create a portfolio and record the caller as owner."""
+        response = self.create_entity('portfolio', **kwargs)
+        self.logger.debug('Step 1: Creating Porfolio Document')
+        self.logger.debug(response)
+        if not response['success']:
+            response['message'] = 'Could not create the Portfolio Entity'
+            return response, None
+
+        owned = self._write_ownership(kwargs.get('user_id'), response['document']['_id'])
+        self.logger.debug('Step 1b: Recording portfolio ownership')
+        self.logger.debug(owned)
+        if not owned.get('success'):
+            owned['message'] = owned.get('message') or 'Could not record ownership'
+            return owned, None
+        return response, owned
+
+    @coalesced_trees
+    def create_portfolio(self, **kwargs):
+        """Create a portfolio the caller owns. No team is created."""
+        response, owned = self._open_portfolio(**kwargs)
+        if owned is None:
+            return response
+        return {
+            "success": True,
+            "message": "Portfolio created",
+            "status": 200,
+            "document": response["document"],
+        }
+
     @coalesced_trees
     def create_portfolio_funnel(self,**kwargs):
         result = {}
@@ -3581,27 +3659,10 @@ class AuthController:
 
         self.logger.debug('Initiating CREATE PORTFOLIO FUNNEL')
 
-
-        #1. Create Porfolio Document
-        #Input: kwargs['name'] and kwargs['about'] 
-        response_1 = self.create_entity('portfolio',**kwargs)
-        
-        self.logger.debug('Step 1: Creating Porfolio Document')
-        self.logger.debug(response_1)
-        
-  
-        if not response_1['success']:
-            response_1['message'] = 'Could not create the Portfolio Entity'                
+        response_1, owned = self._open_portfolio(**kwargs)
+        if owned is None:
             return response_1
-        else:
-            transaction.append(response_1)
-
-        owned = self._write_ownership(kwargs.get('user_id'), response_1['document']['_id'])
-        self.logger.debug('Step 1b: Recording portfolio ownership')
-        self.logger.debug(owned)
-        if not owned.get('success'):
-            owned['message'] = owned.get('message') or 'Could not record ownership'
-            return owned
+        transaction.append(response_1)
         transaction.append(owned)
 
         
@@ -4629,24 +4690,10 @@ class AuthController:
                 transaction.append(response_3b)
 
 
-        #4. Remove team-org rels
-        response_4 = self.list_rel(
-                'team:org',
-                team_id=kwargs['team_id']
-                )
-        
-        for org in response_4['document']['items']:
-
-            response_4a = self.delete_rel(
-                    'team:org',
-                    team_id=kwargs['team_id'],
-                    user_id=org['rel']
-                    )   
-            if not response_4a['success']:
-                response_4a['message'] = 'Could not remove Team-Org relationship'
-                return response_4a                 
-            else:
-                transaction.append(response_4a)
+        #4. Remove every grant and link the team still holds
+        failed = self._remove_team_links(kwargs['team_id'], transaction)
+        if failed:
+            return failed
 
 
         #All went good, Summarize Transaction Success 
@@ -4718,6 +4765,375 @@ class AuthController:
         self.logger.debug(result)            
         return result
 
+
+    # ------------------------------------------------------------------
+    # Team management for the portfolio owner and its maintainers.
+    #
+    # The /v1 API calls a team a group. A team grants nothing by itself.
+    # These methods never add the caller to a team, and they do not require
+    # the caller to be on one. Every method checks the owner or maintainer
+    # first, because the entity and funnel writers below them do not.
+    # ------------------------------------------------------------------
+
+    TEAM_PROFILE_KEYS = ('name', 'about', 'tags', 'preferences')
+
+    def require_portfolio_manager(self, user_id, portfolio_id):
+        """Owner or maintainer. Team membership does not pass."""
+        if self.require_portfolio_owner(user_id, portfolio_id).get("success"):
+            return {"success": True, "status": 200}
+        if self.require_portfolio_maintainer(user_id, portfolio_id).get("success"):
+            return {"success": True, "status": 200}
+        return {"success": False, "message": "Unauthorized", "status": 403}
+
+    def _team_document(self, portfolio_id, team_id):
+        """The team entity, only when it belongs to this portfolio."""
+        if not self._rel_key_ok(portfolio_id) or not self._rel_key_ok(team_id):
+            return None
+        found = self.get_entity('team', portfolio_id=portfolio_id, team_id=team_id)
+        if not found or not found.get('success'):
+            return None
+        document = found.get('document')
+        return document if isinstance(document, dict) else None
+
+    @staticmethod
+    def _team_not_found():
+        return {"success": False, "message": "Team not found", "status": 404}
+
+    def _team_name_taken(self, portfolio_id, name, except_team_id=None):
+        wanted = str(name or '').strip().casefold()
+        for document in self._portfolio_team_documents(portfolio_id):
+            if except_team_id and document.get('_id') == except_team_id:
+                continue
+            if str(document.get('name') or '').strip().casefold() == wanted:
+                return True
+        return False
+
+    def _team_member_ids(self, team_id):
+        listed = self.AUM.list_rel('irn:rel:team:user:' + team_id + ':*', limit=1000)
+        items = ((listed or {}).get('document') or {}).get('items') or []
+        return [item.get('rel') for item in items if item.get('rel')]
+
+    @staticmethod
+    def _team_public(document, member_count):
+        return {
+            "team_id": document.get('_id'),
+            "name": document.get('name') or '',
+            "about": document.get('about') or '',
+            "tags": document.get('tags') or {},
+            "preferences": document.get('preferences') or {},
+            "member_count": member_count,
+        }
+
+    def _rel_values(self, reltype, **data):
+        listed = self.list_rel(reltype, **data)
+        items = ((listed or {}).get('document') or {}).get('items') or []
+        return [item.get('rel') for item in items if item.get('rel')]
+
+    def _drop_rel(self, reltype, label, transaction, **data):
+        deleted = self.delete_rel(reltype, **data)
+        if not deleted or not deleted.get('success'):
+            failed = dict(deleted or {})
+            failed['success'] = False
+            failed['message'] = 'Could not remove ' + label
+            failed.setdefault('status', 500)
+            return failed
+        transaction.append(deleted)
+        return None
+
+    def _remove_team_memberships(self, team_id, transaction):
+        for member_id in self._team_member_ids(team_id):
+            for reltype in ('team:user', 'user:team'):
+                failed = self._drop_rel(
+                    reltype,
+                    'Team-User relationship',
+                    transaction,
+                    team_id=team_id,
+                    user_id=member_id,
+                )
+                if failed:
+                    return failed
+        return None
+
+    def _remove_team_links(self, team_id, transaction):
+        """Drop what a team holds besides its members and its portfolio link.
+
+        That is every extension grant (assign, role, org), the older team:org
+        rels, ring and collection links, pending invitations, the open join
+        code, and waiting access requests. A team id is never reused, but its
+        codes must stop working the moment the team is gone.
+        """
+        failed = self._remove_team_policy_links(team_id, transaction)
+        if failed:
+            return failed
+
+        for kind in self.INSTALLABLE_TYPES:
+            rels = self._installable_rel_types(kind)
+            for entity_id in self._rel_values(rels['assign'], team_id=team_id):
+                ident = {'tool_id': entity_id, 'extension_id': entity_id}
+                for role_id in self._rel_values(rels['role'], team_id=team_id, **ident):
+                    failed = self._drop_rel(
+                        rels['role'], 'Team-Role relationship', transaction,
+                        team_id=team_id, role_id=role_id, **ident,
+                    )
+                    if failed:
+                        return failed
+                for org_id in self._rel_values(rels['org'], team_id=team_id, **ident):
+                    failed = self._drop_rel(
+                        rels['org'], 'Team-Org relationship', transaction,
+                        team_id=team_id, org_id=org_id, **ident,
+                    )
+                    if failed:
+                        return failed
+                failed = self._drop_rel(
+                    rels['assign'], 'Team-Extension relationship', transaction,
+                    team_id=team_id, **ident,
+                )
+                if failed:
+                    return failed
+
+        for org_id in self._rel_values('team:org', team_id=team_id):
+            failed = self._drop_rel(
+                'team:org', 'Team-Org relationship', transaction,
+                team_id=team_id, org_id=org_id,
+            )
+            if failed:
+                return failed
+
+        for reltype, name_key in (('team:ring', 'ring_name'), ('team:collection', 'collection_name')):
+            for rel in self._rel_values(reltype, team_id=team_id):
+                org_id, _, name = str(rel).partition('/')
+                failed = self._drop_rel(
+                    reltype, 'Team link', transaction,
+                    team_id=team_id, org_id=org_id, **{name_key: name},
+                )
+                if failed:
+                    return failed
+
+        for row in self._team_invite_rows(team_id):
+            self._delete_team_invite_row(team_id, row)
+        for row in self._team_join_rows(team_id):
+            self._delete_team_join_row(team_id, row['code'])
+        for user_id in self._access_user_ids(team_id):
+            self.delete_rel('team:access', team_id=team_id, user_id=user_id)
+        return None
+
+    def list_teams(self, portfolio_id, user_id=None):
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid portfolio id", "status": 400}
+        teams = []
+        for document in self._portfolio_team_documents(portfolio_id):
+            team_id = document.get('_id')
+            if not team_id:
+                continue
+            teams.append(self._team_public(document, len(self._team_member_ids(team_id))))
+        teams.sort(key=lambda team: (team['name'].casefold(), team['team_id']))
+        return {"success": True, "message": "Teams listed", "status": 200, "document": teams}
+
+    def get_team(self, portfolio_id, team_id, user_id=None):
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        document = self._team_document(portfolio_id, team_id)
+        if document is None:
+            return self._team_not_found()
+        return {
+            "success": True,
+            "message": "Team found",
+            "status": 200,
+            "document": self._team_public(document, len(self._team_member_ids(team_id))),
+        }
+
+    @coalesced_trees
+    def create_team(self, portfolio_id, name, about='', tags=None, preferences=None, user_id=None):
+        """Create a team. The caller is not added to it."""
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if not self._rel_key_ok(portfolio_id):
+            return {"success": False, "message": "Invalid portfolio id", "status": 400}
+        label = str(name or '').strip()
+        if not label:
+            return {"success": False, "message": "Team name is required", "status": 400}
+        if self._team_name_taken(portfolio_id, label):
+            return {
+                "success": False,
+                "message": "A team with that name already exists",
+                "status": 409,
+            }
+        created = self.create_entity(
+            'team',
+            name=label,
+            about=str(about or ''),
+            tags=tags,
+            preferences=preferences,
+            portfolio_id=portfolio_id,
+            user_id=self._acting_user_id(user_id),
+        )
+        if not created or not created.get('success'):
+            return created or {"success": False, "message": "Could not create the team", "status": 500}
+        document = created.get('document') or {}
+        linked = self.create_rel(
+            'team:portfolio', portfolio_id=portfolio_id, team_id=document.get('_id')
+        )
+        if not linked or not linked.get('success'):
+            self.AUM.delete_entity(**document)
+            return linked or {
+                "success": False,
+                "message": "Could not relate the team to the portfolio",
+                "status": 500,
+            }
+        return {
+            "success": True,
+            "message": "Team created",
+            "status": 201,
+            "document": self._team_public(document, 0),
+        }
+
+    def update_team(self, portfolio_id, team_id, payload, user_id=None):
+        """Change a team's name, about, tags, or preferences."""
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if self._team_document(portfolio_id, team_id) is None:
+            return self._team_not_found()
+        changes = {
+            key: payload[key]
+            for key in self.TEAM_PROFILE_KEYS
+            if isinstance(payload, dict) and key in payload
+        }
+        if not changes:
+            return {"success": False, "message": "Nothing to update", "status": 400}
+        if 'name' in changes:
+            label = str(changes['name'] or '').strip()
+            if not label:
+                return {"success": False, "message": "Team name is required", "status": 400}
+            if self._team_name_taken(portfolio_id, label, except_team_id=team_id):
+                return {
+                    "success": False,
+                    "message": "A team with that name already exists",
+                    "status": 409,
+                }
+            changes['name'] = label
+        if 'about' in changes:
+            changes['about'] = str(changes['about'] or '')
+        updated = self.update_entity(
+            'team',
+            portfolio_id=portfolio_id,
+            team_id=team_id,
+            user_id=user_id,
+            payload=changes,
+        )
+        if not updated or not updated.get('success'):
+            return updated or {"success": False, "message": "Could not update the team", "status": 500}
+        return {
+            "success": True,
+            "message": "Team updated",
+            "status": 200,
+            "document": self._team_public(
+                updated.get('document') or {}, len(self._team_member_ids(team_id))
+            ),
+        }
+
+    @coalesced_trees
+    def delete_team(self, portfolio_id, team_id, user_id=None):
+        """Remove a team, its memberships, and every grant it held.
+
+        Relationships go first and the entity last, so a failure part way can
+        be retried and nothing is left pointing at a team that is gone.
+        """
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        document = self._team_document(portfolio_id, team_id)
+        if document is None:
+            return self._team_not_found()
+        transaction = []
+        failed = self._remove_team_memberships(team_id, transaction)
+        if failed:
+            return failed
+        failed = self._remove_team_links(team_id, transaction)
+        if failed:
+            return failed
+        for linked_portfolio in self._rel_values('team:portfolio', team_id=team_id):
+            failed = self._drop_rel(
+                'team:portfolio', 'Team-Portfolio relationship', transaction,
+                team_id=team_id, portfolio_id=linked_portfolio,
+            )
+            if failed:
+                return failed
+        unlinked = self.unlink_entity(**document)
+        if not unlinked or not unlinked.get('success'):
+            return unlinked or {"success": False, "message": "Could not delete the team", "status": 500}
+        return {
+            "success": True,
+            "message": "Team deleted",
+            "status": 200,
+            "document": {"team_id": team_id, "deleted": True},
+        }
+
+    def _member_public(self, user):
+        return {
+            "user_id": user.get('_id'),
+            "name": user.get('name') or '',
+            "email": user.get('email') or '',
+        }
+
+    def list_team_members(self, portfolio_id, team_id, user_id=None):
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if self._team_document(portfolio_id, team_id) is None:
+            return self._team_not_found()
+        members = []
+        for member_id in self._team_member_ids(team_id):
+            found = self.get_entity('user', user_id=member_id)
+            user = (found or {}).get('document') if found and found.get('success') else None
+            members.append(self._member_public(user or {'_id': member_id}))
+        return {"success": True, "message": "Members listed", "status": 200, "document": members}
+
+    def add_team_member(self, portfolio_id, team_id, member_id='', email='', user_id=None):
+        """Add an existing user by id or email. Adding twice changes nothing."""
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if self._team_document(portfolio_id, team_id) is None:
+            return self._team_not_found()
+        found = self._find_maintainer_user(member_id, email)
+        if not found.get('success'):
+            return found
+        target = found['document']
+        target_id = target.get('_id')
+        if target_id not in self._team_member_ids(team_id):
+            added = self.add_user_to_team_funnel(user_id=target_id, team_id=team_id)
+            if not added or not added.get('success'):
+                return added or {"success": False, "message": "Could not add the member", "status": 500}
+        return {
+            "success": True,
+            "message": "Member added",
+            "status": 200,
+            "document": self._member_public(target),
+        }
+
+    def remove_team_member(self, portfolio_id, team_id, member_id, user_id=None):
+        denied = self._maintainer_guard(portfolio_id, user_id)
+        if denied:
+            return denied
+        if self._team_document(portfolio_id, team_id) is None:
+            return self._team_not_found()
+        if not self._rel_key_ok(member_id) or member_id not in self._team_member_ids(team_id):
+            return {"success": False, "message": "Member not found", "status": 404}
+        removed = self.remove_user_from_team_funnel(user_id=member_id, team_id=team_id)
+        if not removed or not removed.get('success'):
+            return removed or {"success": False, "message": "Could not remove the member", "status": 500}
+        return {
+            "success": True,
+            "message": "Member removed",
+            "status": 200,
+            "document": {"user_id": member_id, "removed": True},
+        }
 
     @coalesced_trees
     def create_extension_funnel(self,**kwargs):

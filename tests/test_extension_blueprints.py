@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from renglo.blueprint.extension_blueprints import (  # noqa: E402
+    _prepare_blueprint,
     collect_blueprint_documents,
+    extension_of_blueprints_dir,
     get_installed_blueprint,
     resolve_blueprint,
 )
@@ -64,6 +66,41 @@ class InstalledBlueprintTests(unittest.TestCase):
             self.assertIsNone(missing)
             exact = get_installed_blueprint("irma", "data_onboardings", "0.0.1")
             self.assertEqual(exact["name"], "data_onboardings")
+
+
+class BlueprintExtensionTests(unittest.TestCase):
+    """A blueprint records the extension it comes from, in `extension`."""
+
+    def test_the_extension_is_the_folder_that_holds_blueprints(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw) / "schd" / "blueprints"
+            folder.mkdir(parents=True)
+            self.assertEqual(extension_of_blueprints_dir(folder), "schd")
+
+    def test_install_stamps_the_extension(self) -> None:
+        document = {"handle": "irma", "name": "schd_jobs", "fields": []}
+        item = _prepare_blueprint(document, Path("schd_jobs.json"), "schd")
+        self.assertEqual(item["extension"], "schd")
+
+    def test_the_legacy_handle_is_left_alone_and_not_used(self) -> None:
+        document = {"handle": "irma", "name": "schd_jobs", "fields": []}
+        item = _prepare_blueprint(document, Path("schd_jobs.json"), "schd")
+        self.assertEqual(item["handle"], "irma")
+        self.assertEqual(item["irn"], "irn:blueprint:irma:schd_jobs")
+
+    def test_a_file_may_declare_its_own_extension(self) -> None:
+        document = {"name": "schd_jobs", "extension": "schd", "fields": []}
+        item = _prepare_blueprint(document, Path("schd_jobs.json"), "schd")
+        self.assertEqual(item["extension"], "schd")
+
+    def test_a_file_cannot_claim_another_extension(self) -> None:
+        document = {"name": "schd_jobs", "extension": "data", "fields": []}
+        with self.assertRaises(ValueError):
+            _prepare_blueprint(document, Path("schd_jobs.json"), "schd")
+
+    def test_without_an_extension_nothing_is_stamped(self) -> None:
+        item = _prepare_blueprint({"name": "x", "fields": []}, Path("x.json"))
+        self.assertNotIn("extension", item)
 
 
 class ResolveOrderTests(unittest.TestCase):

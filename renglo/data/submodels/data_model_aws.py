@@ -8,6 +8,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from renglo.config_names import setting
 from renglo.auth.auth_controller import AuthController
 from renglo.blueprint.blueprint_controller import BlueprintController
+from renglo.data.collection_index import SLOT_ATTRS, slot_attr
+from renglo.data.collection_keys import collection_key, document_key
 
 
 def _dynamodb_resource(config, region, dynamodb_resource=None):
@@ -40,297 +42,245 @@ class DataModel:
         if not table_name:
             raise ValueError("DATA_TABLE configuration is required but not found")
         self.data_table = self.dynamodb.Table(table_name)
-        self.table_name = table_name  
-            
-    
-   
-    def post_a_b(self,portfolio,org,ring,item):
+        self.table_name = table_name
 
-       
-        
-        item['portfolio_index'] = 'irn:data:'+portfolio
-        item['doc_index'] = org+':'+ring+':'+item['_id'] # _id was generated in the controller
-        
+    def _keys(self, portfolio, org, ring, idx):
+        return {
+            "portfolio_index": collection_key(portfolio, org, ring),
+            "doc_index": document_key(idx),
+        }
+
+    def post_a_b(self, portfolio, org, ring, item):
+        item["portfolio_index"] = collection_key(portfolio, org, ring)
+        item["doc_index"] = document_key(item["_id"])
+
         try:
             self.data_table.put_item(Item=item)
-            #self.increase_item_count(handle,ring)  #TO-DO: Implement increase_item_count!
             return {"message": "Item created", "document": item}
         except ClientError as e:
-            return {"error": e.response['Error']['Message']}
-        
+            return {"error": e.response["Error"]["Message"]}
 
-      
-    
     def get_a_b(self, portfolio, org, ring, limit=10000, lastkey=None):
-        # Construct the partition key and sort key prefix
-        portfolio_index = f'irn:data:{portfolio}'  # This will be used as the partition key (PK)
-        
-        # Sort key (SK) prefix for querying documents based on org, ring, and a generated prefix
-        prefix_doc_index = f'{org}:{ring}:'  # This is the prefix we will use in begins_with for SK
-        
-        #print('portfolio_index:',portfolio_index)
-        #print('prefix_doc_index:',prefix_doc_index)
-                
+        portfolio_index = collection_key(portfolio, org, ring)
         try:
-            # Build the query parameters with KeyConditionExpression
             query_params = {
-                'TableName': self.table_name,
-                'KeyConditionExpression': Key('portfolio_index').eq(portfolio_index) & Key('doc_index').begins_with(prefix_doc_index),
-                'Limit': limit
+                "KeyConditionExpression": Key("portfolio_index").eq(portfolio_index),
+                "Limit": limit,
             }
-            
-            #print('Data Model > query_params:',query_params)
-
-            # Add the ExclusiveStartKey to the query parameters if provided (for pagination)
-            if lastkey:                  
-                query_params['ExclusiveStartKey'] = {
-                        'doc_index': f'{org}:{ring}:{lastkey}',
-                        'portfolio_index': f'irn:data:{portfolio}'
-                    }
- 
-            # Query DynamoDB to get items with matching PK and SK prefix
+            if lastkey:
+                query_params["ExclusiveStartKey"] = {
+                    "portfolio_index": portfolio_index,
+                    "doc_index": document_key(lastkey),
+                }
             response = self.data_table.query(**query_params)
-            
-            # Extract items and pagination key
-            items = response.get('Items', [])
-            endkey = response.get('LastEvaluatedKey')  # Pagination key for next query
-            
-            # Build the result
-            result ={}
-            result['items'] = items
-            if endkey:
-                result['last_id'] = endkey['doc_index'].split(':')[-1]
-            else:
-                result['last_id'] = None
-
+            items = response.get("Items", [])
+            endkey = response.get("LastEvaluatedKey")
+            result = {"items": items}
+            result["last_id"] = endkey["doc_index"] if endkey else None
             return result
-
         except (BotoCoreError, ClientError) as e:
-            return {"error": str(e)}   
-        
-        
-        
+            return {"error": str(e)}
+
     def get_a_b_batch(self, portfolio, org, ring, limit=10000, lastkey=None):
-        # Construct the partition key and sort key prefix
-        portfolio_index = f'irn:data:{portfolio}'  # This will be used as the partition key (PK)
-        
-        # Sort key (SK) prefix for querying documents based on org, ring, and a generated prefix
-        prefix_doc_index = f'{org}:{ring}'  # This is the prefix we will use in begins_with for SK
-                
+        return self.get_a_b(portfolio, org, ring, limit=limit, lastkey=lastkey)
+
+    def get_a_b_c(self, portfolio, org, ring, idx):
         try:
-            # Build the query parameters with KeyConditionExpression
-            query_params = {
-                'TableName': self.table_name,
-                'KeyConditionExpression': Key('portfolio_index').eq(portfolio_index) & Key('doc_index').begins_with(prefix_doc_index),
-                'Limit': limit
-            }
-
-            # Add the ExclusiveStartKey to the query parameters if provided (for pagination)
-            if lastkey:                  
-                query_params['ExclusiveStartKey'] = {
-                        'doc_index': f'{org}:{ring}:{lastkey}',
-                        'portfolio_index': f'irn:data:{portfolio}'
-                    }
- 
-            # Query DynamoDB to get items with matching PK and SK prefix
-            response = self.data_table.query(**query_params)
-            
-            # Extract items and pagination key
-            items = response.get('Items', [])
-            endkey = response.get('LastEvaluatedKey')  # Pagination key for next query
-            
-            # Build the result
-            result ={}
-            result['items'] = items
-            if endkey:
-                result['last_id'] = endkey['doc_index'].split(':')[-1]
-            else:
-                result['last_id'] = None
-
-            return result
-
-        except (BotoCoreError, ClientError) as e:
-            return {"error": str(e)}   
-        
-        
-     
-        
-
-    def get_a_b_c(self,portfolio,org,ring,idx):
-
-        #irn = 'irn:data:'+portfolio+':'+org+':'+ring+':*'
-        portfolio_index = 'irn:data:'+portfolio
-        doc_index = org+':'+ring+':'+idx # _id was generated in the controller      
-        
-  
-        try:
-            
-            response = self.data_table.get_item(Key={'portfolio_index': portfolio_index, 'doc_index': doc_index})        
-            item = response.get('Item')
-
+            response = self.data_table.get_item(Key=self._keys(portfolio, org, ring, idx))
+            item = response.get("Item")
             if item:
                 return item
-            else:
-                return {"error": "Document not found"}
+            return {"error": "Document not found"}
         except ClientError as e:
-            return {"error": e.response['Error']['Message']}
-        
-        
-    
-        
-    def put_a_b_c(self, portfolio, org, ring, idx, item):
-        # Construct the new primary key (partition key) and sort key
-                                                                                                                                             
-        # Set the partition and sort keys in the item
-        portfolio_index = 'irn:data:'+portfolio
-        doc_index = org+':'+ring+':'+item['_id']
-        
-        
-        new_item = item.get('attributes', {})  # Retrieve the new attributes to update
+            return {"error": e.response["Error"]["Message"]}
 
-        if not all([portfolio_index, doc_index, new_item]):
-            return {'error': 'Missing portfolio_index, doc_index, or items'}
+    def put_a_b_c(self, portfolio, org, ring, idx, item):
+        key = self._keys(portfolio, org, ring, item.get("_id") or idx)
+        new_item = item.get("attributes", {})
+
+        if not all([key["portfolio_index"], key["doc_index"], new_item]):
+            return {"error": "Missing portfolio_index, doc_index, or items"}
+
+        if callable(getattr(type(item), "patch", None)) and hasattr(item, "build_index"):
+            return self._put_reindexed(key, item)
 
         try:
-            # Fetch the current item based on the new partition key and sort key
-            response_1 = self.data_table.get_item(Key={'portfolio_index': portfolio_index, 'doc_index': doc_index})
-            if 'Item' not in response_1:
-                return {'error': 'Item not found'}
+            response_1 = self.data_table.get_item(Key=key)
+            if "Item" not in response_1:
+                return {"error": "Item not found"}
 
-            current_items = response_1['Item'].get('attributes', {})  # Retrieve the current attributes
-
-            # Build the update expression for attributes
-            update_expression = "set "  # This will hold the DynamoDB update expression
+            current_items = response_1["Item"].get("attributes", {})
+            update_expression = "set "
             expression_attribute_values = {}
             expression_attribute_names = {}
             updates = []
 
-            # Compare new values with current values and build update expression
-            for key, new_value in new_item.items():
-                current_value = current_items.get(key)
+            for name, new_value in new_item.items():
+                current_value = current_items.get(name)
                 if new_value != current_value:
-                    updates.append(f"attributes.#key{key} = :value{key}")
-                    expression_attribute_values[f":value{key}"] = new_value
-                    expression_attribute_names[f"#key{key}"] = key
+                    updates.append(f"attributes.#key{name} = :value{name}")
+                    expression_attribute_values[f":value{name}"] = new_value
+                    expression_attribute_names[f"#key{name}"] = name
 
             if not updates:
-                return {'message': 'No changes detected'}
+                return {"message": "No changes detected"}
 
-            # Add a timestamp for the "modified" field
             timestamp = datetime.now().isoformat()
             updates.append("modified = :modified")
             expression_attribute_values[":modified"] = timestamp
-
-            # Combine the updates into a single update expression
             update_expression += ", ".join(updates)
 
-            # Update the item in DynamoDB
             response_2 = self.data_table.update_item(
-                Key={'portfolio_index': portfolio_index, 'doc_index': doc_index},  # New partition and sort keys
+                Key=key,
                 UpdateExpression=update_expression,
                 ExpressionAttributeValues=expression_attribute_values,
                 ExpressionAttributeNames=expression_attribute_names,
-                ReturnValues="UPDATED_NEW"
+                ReturnValues="UPDATED_NEW",
             )
-
-            return {'message': 'Item updated', 'response': str(response_2['Attributes'])}
-        
+            return {"message": "Item updated", "response": str(response_2["Attributes"])}
         except ClientError as e:
-            return {'error': str(e)}
-                                                                                                                                        
+            return {"error": str(e)}
 
-   
-    def delete_a_b_c(self,portfolio,org,ring,idx):
+    def _put_reindexed(self, key, item, attempts=5):
+        """Write changed attributes and every slot key in one conditional update.
 
-        #irn = 'irn:data:'+portfolio+':'+org+':'+ring+':*'
-        portfolio_index = 'irn:data:'+portfolio
-        doc_index = org+':'+ring+':'+idx # _id was generated in the controller      
-        
-
-        try: 
-            response = self.data_table.delete_item(Key={'portfolio_index': portfolio_index, 'doc_index': doc_index})
-            return {'message':'Item deleted', 'response':str(response)}
-        except ClientError as e:
-            return {'error': str(e)}
-        
-        
-    
-    #INDEX QUERIES
-    
-    def get_a_b_beginswith(self,query):
-        
-        '''
-        Incoming object instance  
-            {
-            'portfolio':<portfolio_id>,
-            'org':<org_id>,
-            'ring':<ring_id>,
-            'operator':'begins_with',
-            'value':<value>,
-            'limit':<page_limit>,
-            'lastkey':<page_lastkey>,
-            'sort': <asc|desc>
-            }
-        '''
-        
-        
-        portfolio_index = f'irn:data:{query["portfolio"]}'  # This will be used as the partition key (PK)
-        path_index_head = f'irn:h_index:{query["org"]}:{query["ring"]}'
-        if 'value' not in query or not query['value']:
-            path_index_tail = ''
-        else:
-            path_index_tail = f':{query["value"]}'
-        path_index = path_index_head + path_index_tail
-        
-        
+        Slot keys are rebuilt from the latest stored document. Unused slots are
+        removed in the same write. If another write lands in between, the
+        condition fails and the update is rebuilt.
+        """
+        patch = item.patch()
         try:
-            # Build the query parameters with KeyConditionExpression
+            for _ in range(attempts):
+                current = self.data_table.get_item(Key=key, ConsistentRead=True).get("Item")
+                if current is None:
+                    return {"error": "Item not found"}
+                stored = current.get("attributes") or {}
+                merged = {**stored, **patch}
+                new_keys = item.build_index(merged, current) or {}
+
+                updates, removes, values, names = [], [], {}, {}
+                for position, (name, value) in enumerate(patch.items()):
+                    if name in stored and stored[name] == value:
+                        continue
+                    updates.append(f"attributes.#a{position} = :a{position}")
+                    names[f"#a{position}"] = name
+                    values[f":a{position}"] = value
+
+                for attr in SLOT_ATTRS:
+                    wanted = new_keys.get(attr)
+                    present = current.get(attr)
+                    names[f"#{attr}"] = attr
+                    if wanted:
+                        if wanted != present:
+                            updates.append(f"#{attr} = :{attr}")
+                            values[f":{attr}"] = wanted
+                    elif present is not None:
+                        removes.append(f"#{attr}")
+
+                version = item.get("blueprint_version")
+                if version and version != current.get("blueprint_version"):
+                    updates.append("#blueprint_version = :blueprint_version")
+                    names["#blueprint_version"] = "blueprint_version"
+                    values[":blueprint_version"] = version
+
+                item["attributes"] = merged
+                for attr in SLOT_ATTRS:
+                    if new_keys.get(attr):
+                        item[attr] = new_keys[attr]
+                    elif attr in item:
+                        del item[attr]
+
+                if not updates and not removes:
+                    return {"message": "No changes detected"}
+
+                updates.append("#modified = :modified")
+                names["#modified"] = "modified"
+                values[":modified"] = datetime.now().isoformat()
+                expression = "SET " + ", ".join(updates)
+                if removes:
+                    expression += " REMOVE " + ", ".join(removes)
+                if "modified" in current:
+                    condition = "#modified = :seen"
+                    values[":seen"] = current["modified"]
+                else:
+                    condition = "attribute_exists(doc_index) AND attribute_not_exists(#modified)"
+                try:
+                    written = self.data_table.update_item(
+                        Key=key,
+                        UpdateExpression=expression,
+                        ConditionExpression=condition,
+                        ExpressionAttributeValues=values,
+                        ExpressionAttributeNames=names,
+                        ReturnValues="UPDATED_NEW",
+                    )
+                except ClientError as e:
+                    if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                        continue
+                    raise
+                return {"message": "Item updated", "response": str(written["Attributes"])}
+            return {"error": "The document kept changing during the update. Try again"}
+        except ClientError as e:
+            return {"error": str(e)}
+
+    def delete_a_b_c(self, portfolio, org, ring, idx):
+        try:
+            response = self.data_table.delete_item(Key=self._keys(portfolio, org, ring, idx))
+            return {"message": "Item deleted", "response": str(response)}
+        except ClientError as e:
+            return {"error": str(e)}
+
+    def get_a_b_beginswith(self, query):
+        """Read one slot for keys, then load the documents.
+
+        The query names the slot. An empty prefix reads every document that
+        has a value in that slot.
+        """
+        slot = query.get("slot")
+        if slot not in ("a", "b", "c", "d", "e"):
+            return {"error": "Query needs an index slot"}
+        attr = slot_attr(slot)
+        portfolio_index = collection_key(query["portfolio"], query["org"], query["ring"])
+        prefix = "" if query.get("value") in (None, "") else str(query.get("value"))
+        try:
+            condition = Key("portfolio_index").eq(portfolio_index)
+            if prefix:
+                condition = condition & Key(attr).begins_with(prefix)
             query_params = {
-                'TableName': self.table_name,  # Make sure this references the correct DynamoDB table
-                'IndexName': 'path_index',  # Specify the name of your secondary index
-                'KeyConditionExpression': Key('portfolio_index').eq(portfolio_index) & Key('path_index').begins_with(path_index),  # Include both keys
-                'Limit': query['limit'],
-                "ScanIndexForward": False if query['sort'] == 'asc' else True
+                "IndexName": attr,
+                "KeyConditionExpression": condition,
+                "Limit": query["limit"],
+                "ScanIndexForward": query.get("sort") != "desc",
             }
-            
-            print(f'portfolio_index >>> {portfolio_index}')
-            print(f'path_index >>> {path_index}')
-            print(f'QUERY PARAMS >>> {query_params}')
-
-            # Add the ExclusiveStartKey to the query parameters if provided (for pagination)
-            if query['lastkey']:
-                query_params['ExclusiveStartKey'] = query['lastkey'] 
-
-            # Query DynamoDB to get items with matching PK and SK prefix
+            if query.get("lastkey"):
+                query_params["ExclusiveStartKey"] = query["lastkey"]
             response = self.data_table.query(**query_params)
-            
-            # Extract items and pagination key
-            items = response.get('Items', [])
-            endkey = response.get('LastEvaluatedKey')  # Pagination key for next query
-
-            # Build the result
-            result = {
-                'items': items,
-                'lastkey': endkey  # This will be passed as 'lastkey' in the next call if needed
+            found = response.get("Items", [])
+            keys = [
+                {"portfolio_index": row["portfolio_index"], "doc_index": row["doc_index"]}
+                for row in found
+                if row.get("portfolio_index") and row.get("doc_index")
+            ]
+            loaded = {
+                (item.get("portfolio_index"), item.get("doc_index")): item
+                for item in self.batch_get(keys)
             }
-
-            return result
-
+            items = []
+            for row in found:
+                item = loaded.get((row.get("portfolio_index"), row.get("doc_index")))
+                if item:
+                    items.append(item)
+            return {"items": items, "lastkey": response.get("LastEvaluatedKey")}
         except (BotoCoreError, ClientError) as e:
-            return {"error": str(e)}   
-    
-    
-    def get_a_b_greaterthan(self,portfolio_index,path_index):
-        
-        return {'message': 'This feature is not implemented yet'}
-    
-    def get_a_b_lessthan(self,portfolio_index,path_index):
-        
-        return {'message': 'This feature is not implemented yet'}
-    
-    def get_a_b_equalto(self,portfolio_index,path_index):
-        
-        return {'message': 'This feature is not implemented yet'}
+            return {"error": str(e)}
+
+    def get_a_b_greaterthan(self, portfolio_index, path_index):
+        return {"message": "This feature is not implemented yet"}
+
+    def get_a_b_lessthan(self, portfolio_index, path_index):
+        return {"message": "This feature is not implemented yet"}
+
+    def get_a_b_equalto(self, portfolio_index, path_index):
+        return {"message": "This feature is not implemented yet"}
 
     def describe_table(self, logical_name="Ring data"):
         _describe_or_raise(
@@ -351,12 +301,8 @@ class DataModel:
         limit: int,
         last_evaluated_key: Optional[Dict] = None,
     ) -> Tuple[List[Dict], Optional[Dict]]:
-        portfolio_index = f"irn:data:{portfolio}"
-        path_index_prefix = f"irn:h_index:{org}:{ring}"
         kwargs = {
-            "IndexName": "path_index",
-            "KeyConditionExpression": Key("portfolio_index").eq(portfolio_index)
-            & Key("path_index").begins_with(path_index_prefix),
+            "KeyConditionExpression": Key("portfolio_index").eq(collection_key(portfolio, org, ring)),
             "Limit": limit,
         }
         if last_evaluated_key:
@@ -416,6 +362,3 @@ def _scan_projected(table, fields: Iterable[str]) -> Iterator[Dict[str, Any]]:
         last_evaluated_key = response.get("LastEvaluatedKey")
         if not last_evaluated_key:
             break
-    
-    
-    

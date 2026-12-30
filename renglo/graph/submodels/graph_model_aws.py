@@ -414,7 +414,7 @@ class GraphModel:
         exclusive_start_key: Optional[Dict[str, Any]] = None,
     ) -> PageResult:
         """
-        Find all edges of one type pointing into a node using the reverse LSI.
+        Find all edges of one type pointing into a node using the reverse index.
 
         Since backward_index uses wildcard source slots, query by destination node
         prefix and filter by exact edge_type.
@@ -519,6 +519,7 @@ class GraphModel:
             "Limit": limit,
         }
         if exclusive_start_key:
+            # A global index cursor carries the table key and the index key.
             query_kwargs["ExclusiveStartKey"] = exclusive_start_key
         response = self.table.query(**query_kwargs)
         raw_items = response.get("Items", [])

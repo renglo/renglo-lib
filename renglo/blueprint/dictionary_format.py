@@ -22,6 +22,7 @@ _TOP_LEVEL = {
     "version",
     "status",
     "origin",
+    "transformations",
     "handle",
     "irn",
     "_id",
@@ -33,18 +34,20 @@ _TERM = {"id", "label", "description", "inverse", "external_mappings", "status"}
 _TERM_STATUS = {"active", "deprecated"}
 _DOCUMENT_STATUS = {"draft", "final", "deprecated"}
 _ENVELOPE = {"origin", "handle", "irn", "_id", "added", "modified"}
+_FIRST_VERSION = "0.0.0+draft.0"
 
 
 def dictionary_skeleton(name):
     """The document every dictionary starts from. Terms are empty and the version is a draft."""
     return {
-        "id": f"{name}.x.y.z",
+        "id": f"{name}.{_FIRST_VERSION}",
         "name": name,
         "description": "",
         "terms": {},
-        "version": "x.y.z",
+        "version": _FIRST_VERSION,
         "status": "draft",
         "origin": "",
+        "transformations": [],
     }
 
 
@@ -92,7 +95,19 @@ def _document(document, errors):
             errors.append(f"{key} must be a string")
     if "status" in document and document["status"] not in _DOCUMENT_STATUS:
         errors.append('status must be "draft", "final", or "deprecated"')
+    _transformations(document.get("transformations"), errors)
     _terms(name, document.get("terms"), errors)
+
+
+def _transformations(steps, errors):
+    if steps is None:
+        return
+    if not isinstance(steps, list):
+        errors.append("transformations must be a list of steps")
+        return
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or not isinstance(step.get("op"), str):
+            errors.append(f"transformations[{index}] must be an object with an op")
 
 
 def _terms(name, terms, errors):

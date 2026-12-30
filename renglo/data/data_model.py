@@ -6,6 +6,8 @@ renglo.data.submodels.data_model_<implementation>: aws, azure, or another submod
 
 from __future__ import annotations
 
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
 from renglo.submodel import load_submodel
 
 from renglo.data.submodels.data_model_aws import (
@@ -13,6 +15,29 @@ from renglo.data.submodels.data_model_aws import (
     _describe_or_raise,
     _scan_projected,
 )
+
+class ReindexedUpdate(dict):
+    """An update to a document whose slot keys follow its attributes.
+
+    It reads as a plain item. The store uses what rides along to write only
+    the attributes this update changes and to rebuild every slot key from the
+    latest stored document, so two concurrent updates cannot leave a stale key.
+    """
+
+    def __init__(self, item, before, changed, build_index):
+        super().__init__(item)
+        self.before = before            # attributes as they were read
+        self.changed = set(changed)     # names this update sets
+        self.build_index = build_index  # (attributes, stored_item) -> slot keys
+
+    def patch(self):
+        """Attributes to write. Includes any a caller edited after the update was built."""
+        return {
+            key: value
+            for key, value in (self.get('attributes') or {}).items()
+            if key in self.changed or key not in self.before or self.before[key] != value
+        }
+
 
 def _submodel(config):
     return load_submodel("renglo.data.submodels", "data_model", "DataModel", config)

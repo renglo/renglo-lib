@@ -950,8 +950,8 @@ class GraphController:
             cache[node_id] = {}
             return cache[node_id]
 
-        portfolio_index = f"irn:data:{portfolio}"
-        doc_index = f"{org}:{ring}:{idx}"
+        portfolio_index = f"irn:data:{portfolio}:{org}:{ring}"
+        doc_index = idx
         response = table.get_item(
             Key={
                 "portfolio_index": portfolio_index,
@@ -969,6 +969,11 @@ class GraphController:
             "portfolio_index",
             "doc_index",
             "path_index",
+            "index_a",
+            "index_b",
+            "index_c",
+            "index_d",
+            "index_e",
             "modified",
             "added",
             "attributes",

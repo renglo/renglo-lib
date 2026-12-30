@@ -5,7 +5,7 @@ Unified admin tool for ring documents and graph edges.
 Subcommands
 -----------
 purge-ring
-    Delete all documents in a portfolio/org/ring (path_index query).
+    Delete all documents in a portfolio/org/ring (collection partition query).
     Optional --with-graph-edges removes managed graph edges per document first.
 
 clear-graph-edges
@@ -28,7 +28,7 @@ Purpose: Preview how many documents would be deleted — no changes.
 
 What it touches:
 
-Reads from arbitium_data via the path_index for P / O / infrastructure_elements
+Reads from the data table for P / O / infrastructure_elements
 Counts matching documents
 What it does not touch:
 
@@ -118,6 +118,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from renglo.common import load_config
 from renglo.config_names import setting
+from renglo.data.collection_keys import document_location
 from renglo.data.data_controller import DataController
 from renglo.data.data_model import DataModel
 from renglo.graph.graph_controller import GraphController
@@ -289,12 +290,18 @@ def _iter_documents(
     org_filter: Optional[str],
     ring_filter: Optional[str],
 ) -> Iterator[Tuple[str, str, str, str, Optional[str], Dict[str, Any]]]:
-    for item in data_model.scan_projected(["portfolio_index", "doc_index", "_id", "blueprint", "attributes"]):
-        portfolio = _parse_portfolio(item.get("portfolio_index"))
-        doc_bits = _parse_doc_index(item.get("doc_index"))
-        if not portfolio or not doc_bits:
-            continue
-        org, ring, idx = doc_bits
+    for item in data_model.scan_projected(
+        ["portfolio_index", "doc_index", "_id", "blueprint", "attributes", "portfolio", "org", "ring"]
+    ):
+        location = document_location(item)
+        if location:
+            portfolio, org, ring, idx = location
+        else:
+            portfolio = _parse_portfolio(item.get("portfolio_index"))
+            doc_bits = _parse_doc_index(item.get("doc_index"))
+            if not portfolio or not doc_bits:
+                continue
+            org, ring, idx = doc_bits
         if portfolio_filter and portfolio != portfolio_filter:
             continue
         if org_filter and org != org_filter:
@@ -639,12 +646,16 @@ def purge_ring(
             print(f"Skip invalid item missing key fields (_id={doc_id})")
             continue
 
-        doc_bits = _parse_doc_index(str(doc_index))
-        if not doc_bits:
-            failed += 1
-            print(f"Skip invalid doc_index (_id={doc_id}, doc_index={doc_index})")
-            continue
-        item_org, item_ring, idx = doc_bits
+        location = document_location(item)
+        if location:
+            _app, item_org, item_ring, idx = location
+        else:
+            doc_bits = _parse_doc_index(str(doc_index))
+            if not doc_bits:
+                failed += 1
+                print(f"Skip invalid doc_index (_id={doc_id}, doc_index={doc_index})")
+                continue
+            item_org, item_ring, idx = doc_bits
         attributes = item.get("attributes")
         if not isinstance(attributes, dict):
             attributes = {}
@@ -757,7 +768,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove managed graph edges for each document before delete",
     )
     purge.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
-    purge.add_argument("--page-limit", type=int, default=200, help="path_index page size")
+    purge.add_argument("--page-limit", type=int, default=200, help="collection page size")
     purge.add_argument(
         "--skip-cache-refresh",
         action="store_true",

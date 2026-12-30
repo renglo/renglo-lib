@@ -47,6 +47,12 @@ class SchemaFormatTests(unittest.TestCase):
             document = json.loads((WORKSPACE / relative).read_text())
             self.assertIsNone(schema_errors(document), relative)
 
+    def test_extension_names_where_the_schema_comes_from(self):
+        self.assertIsNone(schema_errors(_schema(extension="schd")))
+        for bad in ("Schd", "1x", "a-b", 5):
+            with self.subTest(extension=bad):
+                self.assertIsNotNone(schema_errors(_schema(extension=bad)))
+
     def test_empty_field_list_is_a_schema(self):
         self.assertIsNone(schema_errors({"name": "projects", "label": "Projects", "fields": []}))
 
@@ -83,10 +89,41 @@ class SchemaFormatTests(unittest.TestCase):
         self.assertIn('indexes.path "missing" is not a field', message)
         self.assertIn('indexes.time "script_id" is a source field', message)
 
+    def test_a_field_names_one_slot_and_only_indexable_types_qualify(self):
+        self.assertIsNone(schema_errors(_schema(fields=[_field(index="a")])))
+        self.assertIn("already used", schema_errors(_schema(fields=[_field(index="a"), _field(name="status", index="a")])))
+        self.assertIn("must be one of", schema_errors(_schema(fields=[_field(index="z")])))
+        listed = _field(name="tags", cardinality="multiple", default=[], index="b")
+        self.assertIn("single value", schema_errors(_schema(fields=[listed])))
+        flag = _field(name="open", type="boolean", widget="checkbox", default=False, index="c")
+        self.assertIn("text, number, date, or reference", schema_errors(_schema(fields=[flag])))
+
     def test_unknown_properties_are_refused(self):
         message = schema_errors(_schema(owner="portfolio", fields=[_field(widget_hint="big")]))
         self.assertIn('unknown property "owner"', message)
         self.assertIn('unknown property "widget_hint"', message)
+
+    def test_transformations_are_a_list(self):
+        self.assertIsNone(schema_errors(_schema(transformations=[])))
+        self.assertIn("transformations must be a list", schema_errors(_schema(transformations="rename")))
+
+    def test_dynamo_decimals_count_as_numbers(self):
+        from decimal import Decimal
+
+        stored = _schema(fields=[
+            _field(order=Decimal("0"), search=Decimal("2")),
+            _field(
+                name="budget",
+                label="Budget",
+                type="number",
+                widget="number",
+                default=Decimal("3"),
+                order=Decimal("1"),
+            ),
+        ])
+        self.assertIsNone(schema_errors(stored))
+        self.assertIn("order must be a non-negative integer", schema_errors(_schema(fields=[_field(order=Decimal("1.5"))])))
+        self.assertIn("order must be a non-negative integer", schema_errors(_schema(fields=[_field(order=Decimal("-1"))])))
 
 
 def sourced_field():

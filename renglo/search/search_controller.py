@@ -246,10 +246,10 @@ class SearchController:
             doc_id = str(hit.get("doc_id", "")).strip()
             if not ring or not doc_id:
                 continue
-            doc_index = f"{org}:{ring}:{doc_id}"
-            key = f"{portfolio}|{doc_index}"
+            doc_index = doc_id
+            key = f"{portfolio}|{org}|{ring}|{doc_index}"
             if key not in key_to_hits:
-                keys.append({"portfolio_index": f"irn:data:{portfolio}", "doc_index": doc_index})
+                keys.append({"portfolio_index": f"irn:data:{portfolio}:{org}:{ring}", "doc_index": doc_index})
                 key_to_hits[key] = []
             key_to_hits[key].append(index)
 
@@ -259,22 +259,24 @@ class SearchController:
         resolved_map: Dict[str, Dict[str, Any]] = {}
         for item in documents.batch_get(keys):
             doc_index = str(item.get("doc_index", ""))
-            key = f"{portfolio}|{doc_index}"
+            ring_name = str(item.get("ring") or "")
+            org_name = str(item.get("org") or org)
+            key = f"{portfolio}|{org_name}|{ring_name}|{doc_index}"
             resolved_map[key] = {
                 "_id": item.get("_id"),
                 "_modified": item.get("modified", ""),
-                "_index": item.get("path_index", ""),
+                "_index": item.get("index_a", ""),
                 "attributes": item.get("attributes", {}),
                 "blueprint": item.get("blueprint"),
-                "ring": doc_index.split(":")[1] if ":" in doc_index else None,
+                "ring": ring_name or None,
             }
 
         resolved_hits: List[Dict[str, Any]] = []
         for hit in hits:
             ring = str(hit.get("ring", "")).strip()
             doc_id = str(hit.get("doc_id", "")).strip()
-            doc_index = f"{org}:{ring}:{doc_id}"
-            key = f"{portfolio}|{doc_index}"
+            doc_index = doc_id
+            key = f"{portfolio}|{org}|{ring}|{doc_index}"
             resolved_hits.append({**hit, "document": resolved_map.get(key)})
         return resolved_hits
 
